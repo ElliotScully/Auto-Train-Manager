@@ -1,0 +1,151 @@
+# Auto Train Manager — design contract
+
+Target: **Factorio 2.1.23** (Space Age + elevated-rails installed). `info.json` `factorio_version = "2.1"`.
+Internal mod name `auto-train-manager`, prefix every prototype/setting/GUI name with `atm-`.
+
+Local resources:
+- Game: `/mnt/Fast Files/SteamLibrary/steamapps/common/Factorio` (binary `bin/x64/factorio`)
+- API docs (authoritative, 2.1.23): `<game>/doc-html/runtime-api.json`, `<game>/doc-html/prototype-api.json`
+- Base prototypes for reference: `<game>/data/base/prototypes/`
+- User mods dir (do NOT write there while developing): `~/.var/app/com.valvesoftware.Steam/.factorio/mods`
+
+## Agreed behaviour (fixed — do not change)
+1. Player drags a selection tool (`atm-signal-planner`) over rails.
+2. Mod plans a new signal layout and shows a **per-player preview** (rendering + small GUI with counts, Confirm, Cancel).
+3. On Confirm: trains in the selection are paused (manual mode, speed 0), existing signals are ordered for deconstruction, new signals placed as ghosts, all in ONE undo item for that player. When every ghost is built and every removal is gone (or the job was undone/cancelled), paused trains go back to automatic.
+4. In map editor (`player.controller_type == defines.controllers.editor`) or `player.cheat_mode`, swap instantly instead (destroy + create real entities, no train pausing).
+5. One-way track only. Two-way or undeterminable track is left untouched and highlighted.
+6. Signals at the edge of the selection are kept; the new layout joins them.
+7. Block length L (tiles) = longest train on/scheduled to the selected network; fallback/override from settings.
+8. Rules: chain in / rail out at intersections; mainline rail signals every L; exit blocks shorter than L are still signalled but warned; stations and stackers detected (rail signal at stacker lane exit).
+9. Multiplayer-safe: state only in `storage`, no `game`/`player`-local state outside it, deterministic iteration (never iterate `pairs` over tables keyed by non-integer/entity data when order affects output — sort or use arrays).
+
+## File layout and ownership
+
+```
+info.json, data.lua, settings.lua, locale/en/locale.cfg, control.lua   -- UI agent
+scripts/preview.lua, scripts/train_length.lua, scripts/util.lua        -- UI agent
+scripts/rail_graph.lua, scripts/direction.lua, scripts/clusters.lua,
+scripts/planner.lua, scripts/remote.lua                                 -- planner agent
+scripts/executor.lua                                                    -- executor agent
+tests/                                                                  -- planner agent creates harness; others may add cases
+```
+Modules are plain `local M = {} ... return M`, required as `require("scripts.planner")`.
+
+## Settings (settings.lua, all `runtime-global`)
+- `atm-default-train-length` int, default 4, min 1, max 50 — carriages (loco+wagons) used when no train is detected.
+- `atm-train-length-override` int, default 0, min 0, max 50 — if > 0, always use this many carriages.
+- `atm-block-margin` double, default 2, min 0 — extra tiles added to L.
+
+Carriage length constant: **7 tiles** per carriage (6 connection + 1 joint for vanilla rolling stock). `train_length.lua` uses `carriage.prototype.connection_distance + carriage.prototype.joint_distance` when available, else 7.
+
+## Public module contracts
+
+### scripts/train_length.lua (UI agent)
+```lua
+-- rails: array of LuaEntity rails (the selection); returns L in tiles (number) and info table
+M.detect(surface, force, rails, stops) --> length_tiles, {source="detected"|"default"|"override", carriages=n}
+```
+Detected = max carriage count over trains that have any carriage on one of `rails` (use `carriage.get_rail? ` / train.front_end/back_end rails or `surface.find_entities_filtered` for rolling stock in the area) or are scheduled to any of `stops` (`stop.get_train_stop_trains()`). L = sum of carriage lengths + margin.
+
+### scripts/planner.lua (planner agent)
+```lua
+M.plan(surface, force, area, opts) --> plan
+-- opts = { train_length = <tiles number> }
+plan = {
+  surface_index = uint, force_name = string, area = BoundingBox,
+  train_length = number,
+  rails = { LuaEntity, ... },          -- processed (one-way, selected) rails
+  stops = { LuaEntity, ... },          -- train stops attached to processed rails
+  removals = { LuaEntity, ... },       -- existing rail-signal / rail-chain-signal entities AND their entity-ghosts to remove
+  placements = {                       -- new signals to build (already diffed: identical existing signals appear in neither list)
+    { kind = "rail"|"chain", position = MapPosition, direction = defines.direction, rail_layer = defines.rail_layer },
+  },
+  warnings = {
+    { kind = "short_exit"|"short_stacker_lane"|"two_way"|"unknown_direction"|"place_failed",
+      position = MapPosition, rails = { LuaEntity, ... } (optional) },
+  },
+  stats = { rails = n, clusters = n, kept = n },
+}
+```
+`M.plan` does not modify the world. It must be deterministic.
+
+`opts.train_length` is supplied by the caller (control.lua computes it via `train_length.detect` on the selected rails/stops). Planner exposes `M.collect(surface, force, area) --> rails, stops` so control can compute length before planning:
+```lua
+M.collect(surface, force, area) --> rails (array, sorted by position), stops (array)
+```
+
+### scripts/executor.lua (executor agent)
+```lua
+M.execute(player, plan) --> job_id or nil   -- applies the plan (bots or instant mode)
+M.on_tick(event)   -- control.lua calls this every tick; executor only does work every 60 ticks
+M.init()           -- create storage tables; called from on_init and on_configuration_changed
+```
+Storage owned by executor: `storage.atm_jobs`, `storage.atm_next_job_id`.
+
+Bot mode details:
+- Before touching signals: for every train with a carriage on a plan rail: remember `{train_id, was_manual}`; set `manual_mode = true`, `speed = 0`. Skip trains already manual (don't resume them later).
+- All orders in a single tick: first action uses `undo_index = 0`, all following `undo_index = 1`, with `player = player`.
+  - `entity.order_deconstruction(force, player, undo_index)` for each removal (for ghosts in removals just `destroy()` them).
+  - `surface.create_entity{name="entity-ghost", inner_name="rail-signal"|"rail-chain-signal", position, direction, rail_layer, force, player, undo_index}`. If create fails (nil), add a `place_failed` warning, print it to the player.
+- Job finished when every created ghost is invalid (built or removed) AND every removal entity is invalid or `not to_be_deconstructed()`. Then restore trains (`manual_mode = false` only for trains we paused, look up via `game.train_manager.get_train_by_id`). Print a completion message.
+- Also finish (and restore trains) if 36000 ticks (10 min) pass — print a timeout notice.
+
+Instant mode: destroy removals, `create_entity{name=kind_entity, position, direction, rail_layer, force}`; no train pausing; job completes immediately.
+
+### scripts/preview.lua (UI agent)
+```lua
+M.show(player, plan)   -- draws rendering objects visible only to `player` (players={player}) and opens GUI
+M.clear(player)        -- destroys rendering + GUI
+```
+Colours: rail placement green circle, chain placement blue circle (radius 0.5) with a short direction line; removal red cross/circle; warnings orange text + rectangle around rails (two_way/unknown: grey/purple outline over rails). GUI `atm-preview-frame` in `player.gui.screen` showing counts + train length source; buttons `atm-confirm`, `atm-cancel`.
+
+### control.lua (UI agent)
+- Events: on_init/on_configuration_changed → `executor.init()`, `storage.atm_previews = storage.atm_previews or {}`.
+- `on_player_selected_area` (item == "atm-signal-planner"): `rails, stops = planner.collect(...)`; if no rails → flying text; `L = train_length.detect(...)`; `plan = planner.plan(surface, force, area, {train_length = L})`; store in `storage.atm_previews[player.index] = {plan=plan, length_info=info}`; `preview.show`.
+- `on_player_alt_selected_area`: clear preview.
+- GUI click confirm → `executor.execute(player, plan)`, clear preview. Cancel → clear.
+- Shortcut `atm-give-planner` + custom input `atm-give-planner` (ALT+S default) put the tool in cursor (`player.cursor_stack.set_stack` / `player.clear_cursor`).
+- `on_tick` → `executor.on_tick`.
+- `require("scripts.remote")` near the top — that file (owned by the planner agent) registers remote interface `auto-train-manager` for tests: `plan(surface_index, force_name, area, train_length)` returns the plan; `execute(player_index, plan)` calls executor.
+- Validate stored plan entities before use (a plan may be stale): if any plan rail invalid on confirm, re-plan.
+
+### data.lua (UI agent)
+- `selection-tool` `atm-signal-planner`, icon `__base__/graphics/icons/rail-signal.png` (size 64), flags `{"only-in-cursor","not-stackable","spawnable"}`, stack_size 1.
+  - `select`: mode `{"any-entity","same-force"}`, entity_type_filters = all rail types + rail-signal + rail-chain-signal + train-stop; border/cursor colour green.
+  - `alt_select`: same filters, colour red ("clear preview").
+- `shortcut` `atm-give-planner` (action `spawn-item`, item_to_spawn `atm-signal-planner`) with the same icon; `custom-input` `atm-give-planner`.
+
+Rail entity types (for filters/find): `straight-rail`, `half-diagonal-rail`, `curved-rail-a`, `curved-rail-b`, `legacy-straight-rail`, `legacy-curved-rail`, `elevated-straight-rail`, `elevated-half-diagonal-rail`, `elevated-curved-rail-a`, `elevated-curved-rail-b`, `rail-ramp`. Ignore `dummy-*` names.
+
+## Planner algorithm (planner agent)
+
+Use the 2.x rail API: `rail.get_rail_end(defines.rail_direction.front|back)` → `LuaRailEnd`; `rail_end.make_copy()`, `:move_forward(defines.rail_connection_direction.left|straight|right)`, `:flip_direction()`, `.location` (RailLocation {position, direction, rail_layer}), `.out_signal_location` (signal on the right of travel = the signal that guards a train travelling **out of this rail end**), `.in_signal_location` (left side = guards trains travelling the opposite way). `rail.get_connected_rail{rail_direction, rail_connection_direction}`, `rail.rail_length`. **Verify these semantics experimentally in the headless harness before relying on them.**
+
+1. **Collect**: rails of the types above, force = player force, centre inside area. Sort by (x, y, name) for determinism. Stops: `train-stop` entities in area whose `connected_rail` is in the set.
+2. **Graph**: a travel state = (rail, end) meaning "a train on this rail moving toward this end". Successors via the three connection directions. Neighbour outside the selection → boundary.
+3. **Direction (direction.lua)**: evidence per rail = set of allowed travel ends:
+   - existing rail/chain signal (or ghost) at an end's `out_signal_location` (match position + direction + rail_layer) → travel toward that end; at `in_signal_location` → travel away from that end.
+   - train stop: travel toward `connected_rail_direction` on `connected_rail`.
+   - Propagate through connections (BFS from evidence, sorted order): if R travels toward end E and E connects to R2's end E2, R2 travels away from E2 (toward its other end); and vice-versa backward.
+   - Rails getting both directions → `two_way`; none → `unknown_direction`. Both are excluded from processing and treated like outside-of-selection (boundary). Emit one warning per connected group of excluded rails.
+4. **Clusters (clusters.lua)**: a rail is a cluster rail if
+   - it connects at some end to ≥2 rails, OR it is one of ≥2 rails connected at a single end of another rail (fork/merge partners), OR
+   - it crosses another processed rail on the same rail_layer (approximate each rail by the chord between its two end positions; proper segment intersection of chords of non-connected rails = crossing).
+   Union-find adjacent/overlapping cluster rails into clusters. Rails that are not cluster rails form simple, unbranched paths.
+5. **Entry/exit signals**: transition non-cluster → cluster = entry: **chain** at the non-cluster rail's exit end `out_signal_location`. Cluster → non-cluster = exit: **rail** signal at the cluster rail's exit end. Deduplicate by position+direction+layer.
+   - Stacker/station feeding: if every exit path of a cluster reaches a train stop before any other cluster entry, that cluster's entries are **rail** signals (stacker lane exit).
+6. **Paths**: from each exit (and from boundary entries) walk forward along non-cluster rails summing `rail_length` until the next cluster entry, a boundary, a dead end, or back to start (loop). With path length D:
+   - Place mainline rail signals at rail ends where accumulated distance from the path start ≥ k·L and remaining distance to the path end ≥ L (only when path ends at a cluster entry; at boundaries/dead ends remaining check only applies before stops).
+   - Do not place mainline signals within L before a train stop (platform).
+   - If the path starts at a cluster exit and ends at a cluster entry with D < L → `short_exit` warning (or `short_stacker_lane` if it ends at a station-feeding cluster).
+   - Pure loops with no cluster: start at the first rail in sorted order and place every L.
+7. **Edges**: existing signals between a processed rail and a non-processed rail (outside / two-way / unknown) are kept; no new signals are placed at those transitions.
+8. **Removals/diff**: removals = existing rail-signal / rail-chain-signal entities and their entity-ghosts (`ghost_type`) on processed interior transitions (between two processed rails). If an existing signal matches a placement exactly (kind, position, direction, layer) drop it from both lists and count it in `stats.kept`.
+
+## Tests (planner agent creates harness)
+`tests/run.sh` — headless run, no user data touched:
+- temp dir with `config.ini` (`read-data=__PATH__executable__/../../data`, `write-data=<tmp>/write`), mods dir containing symlinks to this mod (as `auto-train-manager`) and `tests/atm-test` mod, plus `mod-list.json` enabling base, elevated-rails, quality, space-age, both mods.
+- `factorio -c config.ini --mod-directory <mods> --create <tmp>/t.zip`, then `factorio -c config.ini --mod-directory <mods> --benchmark <tmp>/t.zip --benchmark-ticks 600 --disable-audio`.
+- `tests/atm-test/control.lua` builds layouts on a new lab-tile surface (use `surface.create_entity` for rails/signals/trains), calls `remote.call("auto-train-manager", ...)` or requires nothing from the mod directly, asserts, and `print("ATM-TEST PASS <name>")` / `print("ATM-TEST FAIL <name>: <reason>")`, then `print("ATM-TEST DONE")`. `run.sh` greps the log/stdout and exits non-zero on any FAIL or missing DONE.
+- Keep cases few and meaningful: straight one-way line (mainline spacing), a fork + merge junction (chain in / rail out), a crossing, a station with a 2-lane stacker, a two-way track (skipped), signals on the edge kept, an elevated line.
