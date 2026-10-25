@@ -10,7 +10,8 @@ remote.add_interface("auto-train-manager", {
     return planner.plan(game.get_surface(surface_index), game.forces[force_name], area,
       { train_length = train_length })
   end,
-  execute = function(player_index, plan)
-    return executor.execute(game.get_player(player_index), plan)
+  -- player_index may be nil for scripted runs (no undo, messages to everyone).
+  execute = function(player_index, plan, opts)
+    return executor.execute(player_index and game.get_player(player_index), plan, opts)
   end,
 })

@@ -11,6 +11,14 @@ local function new_surface(name)
   local surface = game.create_surface("atm-" .. name, { width = 512, height = 512 })
   surface.request_to_generate_chunks({ 0, 0 }, 8)
   surface.force_generate_chunk_requests()
+  -- Flat lab floor where cases build: generated water, cliffs and rocks would
+  -- block signal ghosts from being revived.
+  local tiles = {}
+  for x = -64, 63 do
+    for y = -224, 31 do tiles[#tiles + 1] = { name = "lab-dark-1", position = { x, y } } end
+  end
+  surface.set_tiles(tiles)
+  for _, e in ipairs(surface.find_entities({ { -64, -224 }, { 64, 32 } })) do e.destroy() end
   return surface
 end
 
@@ -251,23 +259,148 @@ cases.elevated_line = function()
   check_buildable(s, p)
 end
 
+local function signal_name(pl) return pl.kind == "chain" and "rail-chain-signal" or "rail-signal" end
+
+local function real_signal_at(surface, pl)
+  for _, e in ipairs(surface.find_entities_filtered { name = signal_name(pl), position = pl.position }) do
+    if e.direction == pl.direction then return e end
+  end
+end
+
+local function execute(p, opts)
+  return remote.call("auto-train-manager", "execute", nil, p, opts)
+end
+
+-- Cases may return a list of { delay = ticks, fn = function } steps that run
+-- in order on later ticks (for anything that spans executor polling).
+
+-- Fork/merge line with a train, a stray signal and a rail signal standing
+-- where a chain signal belongs. Bots are simulated by script.
+cases.bot_mode = function()
+  local s = new_surface("bots")
+  local rails = line(s, 1, 0, 80)
+  signal_at(s, rails[1].get_rail_end(FRONT).out_signal_location)
+  bypass(s, rails[20].get_rail_end(FRONT), 20)
+  local a = area(-10, -170, 20, 5)
+  local chain = nil
+  for _, pl in ipairs(plan(s, a).placements) do
+    if pl.kind == "chain" then chain = pl break end
+  end
+  check(chain, "no chain placement in the fork layout")
+  local swap = signal_at(s, chain, "rail-signal")
+  local loco = create(s, { name = "locomotive", position = { 1, -120 }, direction = NORTH })
+  local train = loco.train
+  train.manual_mode = false
+
+  local p = plan(s, a)
+  check(count(p.removals, function(r) return r == swap end) == 1, "swap signal not in removals")
+  check(#p.removals >= 2, "expected the stray signal in removals too")
+  check(execute(p), "bot mode should return a job id")
+  check(train.manual_mode, "train not paused")
+  check(swap.valid and swap.to_be_upgraded() and not swap.to_be_deconstructed(), "swap should be an upgrade")
+  local ghosts = {}
+  for _, pl in ipairs(p.placements) do
+    if not (pl.position.x == chain.position.x and pl.position.y == chain.position.y) then
+      local g = s.find_entities_filtered { name = "entity-ghost", ghost_name = signal_name(pl), position = pl.position }[1]
+      check(g and g.direction == pl.direction, "missing ghost at " .. serpent.line(pl.position))
+      ghosts[#ghosts + 1] = g
+    end
+  end
+  for _, r in ipairs(p.removals) do
+    check(r == swap or r.to_be_deconstructed(), "removal not marked at " .. serpent.line(r.position))
+  end
+
+  return {
+    { delay = 61, fn = function()
+      check(train.manual_mode, "job finished before bots worked")
+      -- Bots deconstruct first; a ghost over an old signal only builds once it is gone.
+      for _, r in ipairs(p.removals) do
+        if r ~= swap and r.valid then r.destroy() end
+      end
+      check(swap.apply_upgrade(), "apply_upgrade failed")
+      for _, g in ipairs(ghosts) do
+        check(g.valid, "ghost vanished")
+        local _, built = g.revive()
+        check(built, "ghost could not be revived")
+      end
+    end },
+    { delay = 70, fn = function()
+      check(not train.manual_mode, "train not resumed after job finished")
+      for _, pl in ipairs(p.placements) do
+        check(real_signal_at(s, pl), "no signal built at " .. serpent.line(pl.position))
+      end
+    end },
+  }
+end
+
+cases.instant_mode = function()
+  local s = new_surface("instant")
+  local rails = line(s, 1, 0, 100)
+  local old = signal_at(s, rails[1].get_rail_end(FRONT).out_signal_location)
+  local p = plan(s, area(-5, -205, 5, 5))
+  check(execute(p, { instant = true }) == nil, "instant mode should not create a job")
+  check(not old.valid, "old signal not removed")
+  check(#p.placements >= 5, "too few placements")
+  for _, pl in ipairs(p.placements) do
+    check(real_signal_at(s, pl), "no real signal at " .. serpent.line(pl.position))
+  end
+  check(#s.find_entities_filtered { name = "entity-ghost" } == 0, "instant mode left ghosts")
+end
+
 local CASE_ORDER = {
   "straight_line", "fork_merge", "crossing", "station_stacker",
   "two_way_skipped", "edge_signals_kept", "elevated_line",
+  "bot_mode", "instant_mode",
 }
 
-local ran = false
-script.on_event(defines.events.on_tick, function()
-  if ran then return end
-  ran = true
-  force = game.forces.player
-  for _, name in ipairs(CASE_ORDER) do
-    local ok, err = pcall(cases[name])
-    if ok then
-      print("ATM-TEST PASS " .. name)
-    else
-      print("ATM-TEST FAIL " .. name .. ": " .. tostring(err))
+-- Multi-tick cases: { name, steps, next_tick }.
+local running = {}
+local started = false
+local ran_done = false
+
+local function report(name, ok, err)
+  if ok then
+    print("ATM-TEST PASS " .. name)
+  else
+    print("ATM-TEST FAIL " .. name .. ": " .. tostring(err))
+  end
+end
+
+local function schedule(name, steps, tick)
+  if steps and #steps > 0 then
+    running[#running + 1] = { name = name, steps = steps, next_tick = tick + steps[1].delay }
+  else
+    report(name, true)
+  end
+end
+
+script.on_event(defines.events.on_tick, function(event)
+  if not started then
+    started = true
+    force = game.forces.player
+    for _, name in ipairs(CASE_ORDER) do
+      local ok, res = pcall(cases[name])
+      if ok then schedule(name, res, event.tick) else report(name, false, res) end
+    end
+  else
+    for i = #running, 1, -1 do
+      local r = running[i]
+      if event.tick >= r.next_tick then
+        local ok, err = pcall(table.remove(r.steps, 1).fn)
+        if not ok then
+          report(r.name, false, err)
+          table.remove(running, i)
+        elseif #r.steps == 0 then
+          report(r.name, true)
+          table.remove(running, i)
+        else
+          r.next_tick = event.tick + r.steps[1].delay
+        end
+      end
     end
   end
-  print("ATM-TEST DONE")
+  if #running == 0 and started and not ran_done then
+    ran_done = true
+    print("ATM-TEST DONE")
+  end
 end)

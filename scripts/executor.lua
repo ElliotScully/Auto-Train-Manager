@@ -1,5 +1,6 @@
 -- Applies a plan from scripts/planner.lua, either through construction bots
--- (ghosts + deconstruction orders, one undo item) or instantly (editor/cheat mode).
+-- (ghosts + deconstruction/upgrade orders, one undo item) or instantly
+-- (editor/cheat mode, or opts.instant for scripted use without a player).
 -- Bot jobs are tracked in storage.atm_jobs and polled every 60 ticks.
 
 local M = {}
@@ -14,8 +15,14 @@ function M.init()
   storage.atm_next_job_id = storage.atm_next_job_id or 1
 end
 
-local function is_instant(player)
-  return player.controller_type == defines.controllers.editor or player.cheat_mode
+local function is_instant(player, opts)
+  if opts.instant then return true end
+  return player ~= nil and (player.controller_type == defines.controllers.editor or player.cheat_mode)
+end
+
+-- Messages go to the player, or to everyone for scripted runs without one.
+local function notify(player, message)
+  if player and player.valid then player.print(message) else game.print(message) end
 end
 
 local function format_position(pos)
@@ -65,7 +72,7 @@ end
 
 local function warn_place_failed(player, plan, position)
   plan.warnings[#plan.warnings + 1] = { kind = "place_failed", position = position }
-  player.print("Auto Train Manager: could not place signal at " .. format_position(position))
+  notify(player, "Auto Train Manager: could not place signal at " .. format_position(position))
 end
 
 local function execute_instant(player, plan, surface, force)
@@ -87,12 +94,39 @@ local function execute_instant(player, plan, surface, force)
       warn_place_failed(player, plan, p.position)
     end
   end
-  player.print(string.format("Auto Train Manager: signals replaced instantly (%d removed, %d placed).",
+  notify(player, string.format("Auto Train Manager: signals replaced instantly (%d removed, %d placed).",
     removed, placed))
+end
+
+local function location_key(position, direction, rail_layer)
+  return string.format("%g,%g,%d,%d", position.x, position.y, direction, rail_layer)
+end
+
+-- Removals (real signals only) that sit exactly where a placement of the other
+-- kind goes. Those are upgraded in place: a ghost on top of a signal cannot be
+-- built until the old one is gone, and an upgrade is one bot trip.
+-- Returns placement index -> removal entity, and the set of upgraded removals.
+local function find_swaps(plan)
+  local by_location = {}
+  for _, entity in ipairs(plan.removals) do
+    if entity.valid and entity.type ~= "entity-ghost" then
+      by_location[location_key(entity.position, entity.direction, entity.rail_layer)] = entity
+    end
+  end
+  local swaps, swapped = {}, {}
+  for i, p in ipairs(plan.placements) do
+    local entity = by_location[location_key(p.position, p.direction, p.rail_layer)]
+    if entity and entity.name ~= SIGNAL_NAMES[p.kind] and not swapped[entity.unit_number] then
+      swaps[i] = entity
+      swapped[entity.unit_number] = true
+    end
+  end
+  return swaps, swapped
 end
 
 local function execute_bots(player, plan, surface, force)
   local paused = pause_trains(find_trains_on_rails(surface, force, plan.rails))
+  local swaps, swapped = find_swaps(plan)
 
   -- All orders in one tick: the first opens a new undo item, the rest join it.
   local undo_index = 0
@@ -104,7 +138,7 @@ local function execute_bots(player, plan, surface, force)
 
   local removals = {}
   for _, entity in ipairs(plan.removals) do
-    if entity.valid then
+    if entity.valid and not swapped[entity.unit_number] then
       if entity.type == "entity-ghost" then
         entity.destroy()
       elseif entity.order_deconstruction(force, player, next_undo_index()) then
@@ -113,17 +147,27 @@ local function execute_bots(player, plan, surface, force)
     end
   end
 
-  local ghosts = {}
-  for _, p in ipairs(plan.placements) do
-    local ghost = surface.create_entity {
-      name = "entity-ghost", inner_name = SIGNAL_NAMES[p.kind], position = p.position,
-      direction = p.direction, rail_layer = p.rail_layer, force = force,
-      player = player, undo_index = next_undo_index(),
-    }
-    if ghost then
-      ghosts[#ghosts + 1] = ghost
+  local ghosts, upgrades = {}, {}
+  for i, p in ipairs(plan.placements) do
+    local old = swaps[i]
+    if old then
+      if old.order_upgrade { target = SIGNAL_NAMES[p.kind], force = force, player = player,
+            undo_index = next_undo_index() } then
+        upgrades[#upgrades + 1] = old
+      else
+        warn_place_failed(player, plan, p.position)
+      end
     else
-      warn_place_failed(player, plan, p.position)
+      local ghost = surface.create_entity {
+        name = "entity-ghost", inner_name = SIGNAL_NAMES[p.kind], position = p.position,
+        direction = p.direction, rail_layer = p.rail_layer, force = force,
+        player = player, undo_index = next_undo_index(),
+      }
+      if ghost then
+        ghosts[#ghosts + 1] = ghost
+      else
+        warn_place_failed(player, plan, p.position)
+      end
     end
   end
 
@@ -131,28 +175,32 @@ local function execute_bots(player, plan, surface, force)
   storage.atm_next_job_id = job_id + 1
   storage.atm_jobs[job_id] = {
     id = job_id,
-    player_index = player.index,
+    player_index = player and player.index,
     started_tick = game.tick,
     paused_trains = paused,
     ghosts = ghosts,
     removals = removals,
+    upgrades = upgrades,
   }
-  player.print(string.format(
-    "Auto Train Manager: job %d started (%d removals, %d ghosts, %d trains paused).",
-    job_id, #removals, #ghosts, #paused))
+  notify(player, string.format(
+    "Auto Train Manager: job %d started (%d removals, %d ghosts, %d upgrades, %d trains paused).",
+    job_id, #removals, #ghosts, #upgrades, #paused))
   return job_id
 end
 
-function M.execute(player, plan)
+-- player may be nil for scripted use: no undo item, messages via game.print.
+-- opts.instant forces instant mode.
+function M.execute(player, plan, opts)
+  opts = opts or {}
   M.init()
   local surface = game.get_surface(plan.surface_index)
   local force = game.forces[plan.force_name]
   if not (surface and force) then
-    player.print("Auto Train Manager: plan surface or force no longer exists.")
+    notify(player, "Auto Train Manager: plan surface or force no longer exists.")
     return nil
   end
   plan.warnings = plan.warnings or {}
-  if is_instant(player) then
+  if is_instant(player, opts) then
     execute_instant(player, plan, surface, force)
     return nil
   end
@@ -166,14 +214,16 @@ local function job_done(job)
   for _, entity in ipairs(job.removals) do
     if entity.valid and entity.to_be_deconstructed() then return false end
   end
+  for _, entity in ipairs(job.upgrades or {}) do
+    if entity.valid and entity.to_be_upgraded() then return false end
+  end
   return true
 end
 
 local function finish(job_id, job, message)
   resume_trains(job.paused_trains)
   storage.atm_jobs[job_id] = nil
-  local player = game.get_player(job.player_index)
-  if player and player.valid then player.print(message) end
+  notify(job.player_index and game.get_player(job.player_index), message)
 end
 
 function M.on_tick(event)

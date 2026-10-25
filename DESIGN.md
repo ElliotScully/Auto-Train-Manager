@@ -77,7 +77,7 @@ M.collect(surface, force, area) --> rails (array, sorted by position), stops (ar
 
 ### scripts/executor.lua (executor agent)
 ```lua
-M.execute(player, plan) --> job_id or nil   -- applies the plan (bots or instant mode)
+M.execute(player, plan, opts) --> job_id or nil   -- applies the plan (bots or instant mode); player may be nil (scripted: game.print, no undo), opts.instant forces instant mode
 M.on_tick(event)   -- control.lua calls this every tick; executor only does work every 60 ticks
 M.init()           -- create storage tables; called from on_init and on_configuration_changed
 ```
@@ -88,6 +88,7 @@ Bot mode details:
 - All orders in a single tick: first action uses `undo_index = 0`, all following `undo_index = 1`, with `player = player`.
   - `entity.order_deconstruction(force, player, undo_index)` for each removal (for ghosts in removals just `destroy()` them).
   - `surface.create_entity{name="entity-ghost", inner_name="rail-signal"|"rail-chain-signal", position, direction, rail_layer, force, player, undo_index}`. If create fails (nil), add a `place_failed` warning, print it to the player.
+- A placement at the exact position+direction+layer of a removed real signal of the other kind uses `entity.order_upgrade{target, force, player, undo_index}` instead of deconstruct+ghost (a ghost over the old signal can be placed but not built until the old one is gone). Upgraded entities are tracked until invalid or `not to_be_upgraded()`.
 - Job finished when every created ghost is invalid (built or removed) AND every removal entity is invalid or `not to_be_deconstructed()`. Then restore trains (`manual_mode = false` only for trains we paused, look up via `game.train_manager.get_train_by_id`). Print a completion message.
 - Also finish (and restore trains) if 36000 ticks (10 min) pass — print a timeout notice.
 
@@ -107,7 +108,7 @@ Colours: rail placement green circle, chain placement blue circle (radius 0.5) w
 - GUI click confirm → `executor.execute(player, plan)`, clear preview. Cancel → clear.
 - Shortcut `atm-give-planner` + custom input `atm-give-planner` (ALT+S default) put the tool in cursor (`player.cursor_stack.set_stack` / `player.clear_cursor`).
 - `on_tick` → `executor.on_tick`.
-- `require("scripts.remote")` near the top — that file (owned by the planner agent) registers remote interface `auto-train-manager` for tests: `plan(surface_index, force_name, area, train_length)` returns the plan; `execute(player_index, plan)` calls executor.
+- `require("scripts.remote")` near the top — that file (owned by the planner agent) registers remote interface `auto-train-manager` for tests: `plan(surface_index, force_name, area, train_length)` returns the plan; `execute(player_index_or_nil, plan, opts)` calls executor.
 - Validate stored plan entities before use (a plan may be stale): if any plan rail invalid on confirm, re-plan.
 
 ### data.lua (UI agent)
