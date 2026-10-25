@@ -1,0 +1,9 @@
+{
+  "name": "auto-train-manager",
+  "version": "0.1.0",
+  "title": "Auto Train Manager",
+  "author": "dark",
+  "factorio_version": "2.1",
+  "dependencies": ["base >= 2.1", "? elevated-rails"],
+  "description": "Selection tool that replans rail signals on one-way track: chain in, rail out, mainline blocks sized to your longest train."
+}
