@@ -47,26 +47,53 @@ local function draw_removal(draw, entity)
   draw("draw_line", { color = color, width = 3, from = { p.x - 0.4, p.y + 0.4 }, to = { p.x + 0.4, p.y - 0.4 } })
 end
 
-local function outline_rails(draw, rails, color)
-  for _, rail in ipairs(rails or {}) do
-    if rail.valid then
-      local box = rail.bounding_box
-      draw("draw_rectangle", { color = color, width = 2, left_top = box.left_top, right_bottom = box.right_bottom })
-    end
-  end
+-- Huge selections can produce thousands of skipped rails; drawing stops at
+-- these budgets and the GUI says so.
+local MAX_RAIL_LINES = 4000
+local MAX_WARNING_TEXTS = 200
+
+local function draw_rail_line(draw, rail, color)
+  if not rail.valid then return end
+  local a = rail.get_rail_end(defines.rail_direction.front).location.position
+  local b = rail.get_rail_end(defines.rail_direction.back).location.position
+  draw("draw_line", { color = color, width = 4, from = a, to = b })
 end
 
-local function draw_warning(draw, warning)
-  local color = COLORS[warning.kind] or COLORS.warning
-  outline_rails(draw, warning.rails, color)
-  draw("draw_text", {
-    text = { "atm.warning-" .. warning.kind },
-    color = COLORS.warning,
-    target = warning.position,
-    scale = 1.2,
-    alignment = "center",
-    vertical_alignment = "middle",
-  })
+-- Returns true when something was left out because of the budgets.
+local function draw_warnings(draw, warnings)
+  local lines, texts, truncated = 0, 0, false
+  for _, warning in ipairs(warnings) do
+    local color = COLORS[warning.kind] or COLORS.warning
+    for _, rail in ipairs(warning.rails or {}) do
+      if lines >= MAX_RAIL_LINES then truncated = true break end
+      draw_rail_line(draw, rail, color)
+      lines = lines + 1
+    end
+    if texts >= MAX_WARNING_TEXTS then
+      truncated = true
+    else
+      texts = texts + 1
+      draw("draw_text", {
+        text = { "atm.warning-" .. warning.kind },
+        color = COLORS.warning,
+        target = warning.position,
+        scale = 1.2,
+        alignment = "center",
+        vertical_alignment = "middle",
+      })
+    end
+  end
+  return truncated
+end
+
+local WARNING_KINDS = { "two_way", "unknown_direction", "short_exit", "short_stacker_lane", "place_failed" }
+
+local function warning_counts(warnings)
+  local counts = {}
+  for _, warning in ipairs(warnings) do
+    counts[warning.kind] = (counts[warning.kind] or 0) + 1
+  end
+  return counts
 end
 
 local function count_kinds(placements)
@@ -77,7 +104,7 @@ local function count_kinds(placements)
   return rail, chain
 end
 
-local function open_gui(player, plan, length_info)
+local function open_gui(player, plan, length_info, truncated)
   local frame = player.gui.screen.add({ type = "frame", name = FRAME, direction = "vertical", caption = { "atm.preview-title" } })
   local rail, chain = count_kinds(plan.placements)
   frame.add({ type = "label", caption = { "atm.placements-rail", rail } })
@@ -85,6 +112,13 @@ local function open_gui(player, plan, length_info)
   frame.add({ type = "label", caption = { "atm.removals", #plan.removals } })
   frame.add({ type = "label", caption = { "atm.kept", plan.stats and plan.stats.kept or 0 } })
   frame.add({ type = "label", caption = { "atm.warnings", #plan.warnings } })
+  local counts = warning_counts(plan.warnings)
+  for _, kind in ipairs(WARNING_KINDS) do
+    if counts[kind] then
+      frame.add({ type = "label", caption = { "atm.warning-count", { "atm.warning-" .. kind }, counts[kind] } })
+    end
+  end
+  if truncated then frame.add({ type = "label", caption = { "atm.overlay-truncated" } }) end
   if length_info then
     frame.add({ type = "label", caption = {
       "atm.train-length", string.format("%.1f", plan.train_length), length_info.carriages,
@@ -120,8 +154,8 @@ function M.show(player, plan, length_info)
   end
   for _, placement in ipairs(plan.placements) do draw_placement(draw, placement) end
   for _, entity in ipairs(plan.removals) do draw_removal(draw, entity) end
-  for _, warning in ipairs(plan.warnings) do draw_warning(draw, warning) end
-  open_gui(player, plan, length_info)
+  local truncated = draw_warnings(draw, plan.warnings)
+  open_gui(player, plan, length_info, truncated)
 end
 
 return M

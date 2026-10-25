@@ -177,7 +177,9 @@ function M.plan(surface, force, area, opts)
   local rails, stops = rail_graph.collect(surface, force, area)
   local graph = rail_graph.build(rails)
   local signals = rail_graph.index_signals(surface, force, area)
-  local toward, status = direction.resolve(graph, signals, stops)
+  local drive_side = (opts and opts.drive_side) or settings.global["atm-drive-side"].value
+  local toward, status = direction.resolve(graph, signals, stops,
+    { surface = surface, force = force, drive_side = drive_side })
   local warnings = {}
   excluded_warnings(graph, status, warnings)
 

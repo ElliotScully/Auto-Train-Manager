@@ -25,4 +25,12 @@ data:extend({
     minimum_value = 0,
     order = "c",
   },
+  {
+    type = "string-setting",
+    name = "atm-drive-side",
+    setting_type = "runtime-global",
+    default_value = "right",
+    allowed_values = { "right", "left" },
+    order = "d",
+  },
 })

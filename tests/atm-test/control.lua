@@ -259,6 +259,98 @@ cases.elevated_line = function()
   check_buildable(s, p)
 end
 
+-- One-way mainline with a two-way spur (signals facing both ways on it):
+-- the spur must not stop the mainline from being planned.
+cases.two_way_spur = function()
+  local s = new_surface("spur")
+  local rails = line(s, 1, 0, 80)
+  signal_at(s, rails[1].get_rail_end(FRONT).out_signal_location)
+  local e, spur = extend_all(s, rails[30].get_rail_end(FRONT), { 1, 1, -1, -1 }), {}
+  for k = 1, 10 do e, spur[k] = extend(s, e, 0) end
+  local mid = spur[5].get_rail_end(FRONT)
+  signal_at(s, mid.out_signal_location)
+  signal_at(s, mid.in_signal_location)
+  local p = plan(s, area(-10, -170, 30, 5))
+  local processed = {}
+  for _, r in ipairs(p.rails) do processed[r.unit_number] = true end
+  for _, r in ipairs(rails) do check(processed[r.unit_number], "mainline rail skipped at y=" .. r.position.y) end
+  for _, r in ipairs(spur) do check(not processed[r.unit_number], "two-way spur rail processed") end
+  check(has_warning(p, "two_way"), "two_way warning missing")
+  check(count(p.placements, function(pl) return pl.position.x > 1 and pl.position.x < 3 end) >= 3,
+    "mainline signals missing")
+  check_buildable(s, p)
+end
+
+local function point_segment_distance(p, a, b)
+  local dx, dy = b.x - a.x, b.y - a.y
+  local t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / (dx * dx + dy * dy)
+  t = math.max(0, math.min(1, t))
+  local x, y = a.x + t * dx - p.x, a.y + t * dy - p.y
+  return math.sqrt(x * x + y * y)
+end
+
+local function distance_to_track(pos, track)
+  local best = math.huge
+  for _, r in ipairs(track) do
+    local a = r.get_rail_end(FRONT).location.position
+    local b = r.get_rail_end(BACK).location.position
+    best = math.min(best, point_segment_distance(pos, a, b))
+  end
+  return best
+end
+
+-- Unsignalled right-hand double track, straight then diagonal. Each track's
+-- signals must sit on the right of its travel, i.e. outside the pair.
+cases.double_track_drive_side = function()
+  local s = new_surface("double")
+  local tracks = {}
+  for k, x in ipairs({ 1, 5 }) do
+    local track = line(s, x, 0, 20)
+    local e = extend_all(s, end_toward(track[20], 0, -1), { 1, 1 })
+    for _ = 1, 30 do
+      local rail
+      e, rail = extend(s, e, 0)
+      track[#track + 1] = rail
+    end
+    tracks[k] = track
+  end
+  local p = plan(s, area(-10, -150, 120, 5))
+  check(#p.warnings == 0, "unexpected warnings: " .. #p.warnings)
+  local per_track, diagonal = { 0, 0 }, { 0, 0 }
+  for _, pl in ipairs(p.placements) do
+    local d1, d2 = distance_to_track(pl.position, tracks[1]), distance_to_track(pl.position, tracks[2])
+    local own, other = math.min(d1, d2), math.max(d1, d2)
+    local k = (d1 < d2) and 1 or 2
+    check(other > own + 2, "signal between the tracks at " .. serpent.line(pl.position))
+    per_track[k] = per_track[k] + 1
+    if pl.position.y < -50 then diagonal[k] = diagonal[k] + 1 end
+  end
+  check(per_track[1] >= 2 and per_track[2] >= 2, "signals per track: " .. serpent.line(per_track))
+  check(diagonal[1] >= 1 and diagonal[2] >= 1, "diagonal signals per track: " .. serpent.line(diagonal))
+  -- East track runs north under right-hand traffic.
+  check(count(p.placements, function(pl) return pl.position.y > -38 and pl.position.x > 5 end) >= 1,
+    "northbound signals should be east of the east track")
+  check_buildable(s, p)
+end
+
+-- Unsignalled single track: only an automatic train tells the direction.
+cases.train_direction = function()
+  local s = new_surface("train")
+  line(s, 1, 0, 80)
+  local a = area(-5, -165, 5, 5)
+  local p = plan(s, a)
+  check(#p.placements == 0 and has_warning(p, "unknown_direction"), "no evidence should mean unknown")
+  local loco = create(s, { name = "locomotive", position = { 1, -100 }, direction = defines.direction.south })
+  loco.train.manual_mode = false
+  p = plan(s, a)
+  check(#p.warnings == 0, "unexpected warnings with a train")
+  check(#p.placements >= 3, "too few signals: " .. #p.placements)
+  check(count(p.placements, function(pl) return pl.position.x < 1 end) == #p.placements,
+    "southbound signals must be west of the track")
+  loco.train.manual_mode = true
+  check(#plan(s, a).placements == 0, "manual trains must be ignored")
+end
+
 local function signal_name(pl) return pl.kind == "chain" and "rail-chain-signal" or "rail-signal" end
 
 local function real_signal_at(surface, pl)
@@ -350,6 +442,7 @@ end
 local CASE_ORDER = {
   "straight_line", "fork_merge", "crossing", "station_stacker",
   "two_way_skipped", "edge_signals_kept", "elevated_line",
+  "two_way_spur", "double_track_drive_side", "train_direction",
   "bot_mode", "instant_mode",
 }
 

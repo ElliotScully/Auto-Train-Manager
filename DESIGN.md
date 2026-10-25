@@ -36,6 +36,7 @@ Modules are plain `local M = {} ... return M`, required as `require("scripts.pla
 - `atm-default-train-length` int, default 4, min 1, max 50 — carriages (loco+wagons) used when no train is detected.
 - `atm-train-length-override` int, default 0, min 0, max 50 — if > 0, always use this many carriages.
 - `atm-block-margin` double, default 2, min 0 — extra tiles added to L.
+- `atm-drive-side` string "right"|"left", default "right" — drive side used to infer directions on unsignalled double track.
 
 Carriage length constant: **7 tiles** per carriage (6 connection + 1 joint for vanilla rolling stock). `train_length.lua` uses `carriage.prototype.connection_distance + carriage.prototype.joint_distance` when available, else 7.
 
@@ -51,7 +52,7 @@ Detected = max carriage count over trains that have any carriage on one of `rail
 ### scripts/planner.lua (planner agent)
 ```lua
 M.plan(surface, force, area, opts) --> plan
--- opts = { train_length = <tiles number> }
+-- opts = { train_length = <tiles number>, drive_side = "right"|"left" (optional, default: setting) }
 plan = {
   surface_index = uint, force_name = string, area = BoundingBox,
   train_length = number,
@@ -99,7 +100,7 @@ Instant mode: destroy removals, `create_entity{name=kind_entity, position, direc
 M.show(player, plan)   -- draws rendering objects visible only to `player` (players={player}) and opens GUI
 M.clear(player)        -- destroys rendering + GUI
 ```
-Colours: rail placement green circle, chain placement blue circle (radius 0.5) with a short direction line; removal red cross/circle; warnings orange text + rectangle around rails (two_way/unknown: grey/purple outline over rails). GUI `atm-preview-frame` in `player.gui.screen` showing counts + train length source; buttons `atm-confirm`, `atm-cancel`.
+Colours: rail placement green circle, chain placement blue circle (radius 0.5) with a short direction line; removal red cross/circle; warnings orange text + a coloured line along each affected rail between its two end locations (two_way grey, unknown purple), capped for huge selections; GUI lists warning counts by kind. GUI `atm-preview-frame` in `player.gui.screen` showing counts + train length source; buttons `atm-confirm`, `atm-cancel`.
 
 ### control.lua (UI agent)
 - Events: on_init/on_configuration_changed → `executor.init()`, `storage.atm_previews = storage.atm_previews or {}`.
@@ -125,11 +126,11 @@ Use the 2.x rail API: `rail.get_rail_end(defines.rail_direction.front|back)` →
 
 1. **Collect**: rails of the types above, force = player force, centre inside area. Sort by (x, y, name) for determinism. Stops: `train-stop` entities in area whose `connected_rail` is in the set.
 2. **Graph**: a travel state = (rail, end) meaning "a train on this rail moving toward this end". Successors via the three connection directions. Neighbour outside the selection → boundary.
-3. **Direction (direction.lua)**: evidence per rail = set of allowed travel ends:
-   - existing rail/chain signal (or ghost) at an end's `out_signal_location` (match position + direction + rail_layer) → travel toward that end; at `in_signal_location` → travel away from that end.
-   - train stop: travel toward `connected_rail_direction` on `connected_rail`.
-   - Propagate through connections (BFS from evidence, sorted order): if R travels toward end E and E connects to R2's end E2, R2 travels away from E2 (toward its other end); and vice-versa backward.
-   - Rails getting both directions → `two_way`; none → `unknown_direction`. Both are excluded from processing and treated like outside-of-selection (boundary). Emit one warning per connected group of excluded rails.
+3. **Direction (direction.lua)**: work on **segments** = maximal unbranched chains of rails between joints where more than one rail meets (or dead ends / selection boundary). Each segment gets a direction set {forward, reverse}.
+   - Direct evidence: existing rail/chain signal (or ghost) at an end's `out_signal_location` (match position + direction + rail_layer) → travel toward that end; at `in_signal_location` → travel away from that end. Train stop: travel toward `connected_rail_direction` on `connected_rail`. Automatic trains (`game.train_manager.get_trains{surface, force, is_manual=false}`): heading from `train.path.is_front`, else sign of `speed`, else locomotives facing only one way; evidence at `front_end` / `back_end` rails. Manual trains are ignored. Conflicting direct evidence → segment is `two_way`.
+   - Propagation in breadth-first waves through joints: a segment travelling toward its exit joint makes rails after that joint travel away from it, and rails before its entry joint travel toward it. Decided segments are never changed (so a segment's own evidence always wins); a segment offered both directions in the same wave becomes `two_way`; `two_way` segments never propagate. So a genuinely two-way spot stays local.
+   - Drive side (setting `atm-drive-side`, "right"/"left", `opts.drive_side` overrides): for segments still undecided, a straight or half-diagonal rail with a parallel rail on the same layer on exactly one side, 2.5–10 tiles away perpendicular and overlapping along the track, is double track; with right-hand traffic its partner is on the left of travel. A segment takes the rail-length majority, then propagation runs again into undecided segments only. Verified spacings: straight pairs 4/6/8 apart; the same pairs on diagonals end up 2.83/4.24/5.66 apart, half-diagonals 3.58/5.37/7.16.
+   - Remaining `two_way` / undecided (`unknown_direction`) rails are excluded from processing and treated like outside-of-selection (boundary). One warning per connected group of excluded rails.
 4. **Clusters (clusters.lua)**: a rail is a cluster rail if
    - it connects at some end to ≥2 rails, OR it is one of ≥2 rails connected at a single end of another rail (fork/merge partners), OR
    - it crosses another processed rail on the same rail_layer (approximate each rail by the chord between its two end positions; proper segment intersection of chords of non-connected rails = crossing).
@@ -149,4 +150,6 @@ Use the 2.x rail API: `rail.get_rail_end(defines.rail_direction.front|back)` →
 - temp dir with `config.ini` (`read-data=__PATH__executable__/../../data`, `write-data=<tmp>/write`), mods dir containing symlinks to this mod (as `auto-train-manager`) and `tests/atm-test` mod, plus `mod-list.json` enabling base, elevated-rails, quality, space-age, both mods.
 - `factorio -c config.ini --mod-directory <mods> --create <tmp>/t.zip`, then `factorio -c config.ini --mod-directory <mods> --benchmark <tmp>/t.zip --benchmark-ticks 600 --disable-audio`.
 - `tests/atm-test/control.lua` builds layouts on a new lab-tile surface (use `surface.create_entity` for rails/signals/trains), calls `remote.call("auto-train-manager", ...)` or requires nothing from the mod directly, asserts, and `print("ATM-TEST PASS <name>")` / `print("ATM-TEST FAIL <name>: <reason>")`, then `print("ATM-TEST DONE")`. `run.sh` greps the log/stdout and exits non-zero on any FAIL or missing DONE.
-- Keep cases few and meaningful: straight one-way line (mainline spacing), a fork + merge junction (chain in / rail out), a crossing, a station with a 2-lane stacker, a two-way track (skipped), signals on the edge kept, an elevated line.
+- Keep cases few and meaningful: straight one-way line (mainline spacing), a fork + merge junction (chain in / rail out), a crossing, a station with a 2-lane stacker, a two-way track (skipped), signals on the edge kept, an elevated line, a two-way spur off a one-way line (only the spur skipped), unsignalled right-hand double track (straight + diagonal), direction from an automatic train.
+
+`tests/save_check.sh <save.zip>` copies a save to a temp dir, symlinks the user's mod zips (read-only) plus this mod and `tests/save-check` (analysis mod), plans every surface's whole rail area and prints rail status counts, placements, removals, warning kinds and sample placements.
