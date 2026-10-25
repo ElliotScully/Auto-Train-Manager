@@ -190,6 +190,54 @@ cases.crossing = function()
   check_buildable(s, p)
 end
 
+-- Branch of `turns` then `straights` straight pieces from a rail end; returns the last rail.
+local function branch(surface, rail_end, turns, straights)
+  local e, rail = extend_all(surface, rail_end, turns), nil
+  for _ = 1, straights do e, rail = extend(surface, e, 0) end
+  return rail
+end
+
+-- Right-hand double track running north-south (x=1 southbound, x=7
+-- northbound) with a double track joining from the west: two of the four
+-- curves cross the far straight, as in a typical T junction. Every piece of
+-- it must be one zone: chain in, rail out, nothing inside.
+cases.t_junction_crossing_curves = function()
+  local s = new_surface("tjunction")
+  local south, north = line(s, 1, 0, 80), line(s, 7, 0, 80)
+  signal_at(s, end_toward(south[80], 0, 1).out_signal_location)
+  signal_at(s, north[1].get_rail_end(FRONT).out_signal_location)
+  local function at(rails, y) -- rail whose centre is at y
+    for _, r in ipairs(rails) do if r.position.y == y then return r end end
+  end
+  -- Leaving west: southbound turns right, northbound turns left across x=1.
+  local out_south = branch(s, end_toward(at(south, -51), 0, 1), { 1, 1, 1, 1 }, 12)
+  local out_north = branch(s, end_toward(at(north, -91), 0, -1), { -1, -1, -1, -1 }, 12)
+  -- Joining from the west (built outward from the joint).
+  local in_south = branch(s, end_toward(at(south, -81), 0, -1), { -1, -1, -1, -1 }, 12)
+  local in_north = branch(s, end_toward(at(north, -61), 0, 1), { 1, 1, 1, 1 }, 12)
+  for _, r in ipairs({ out_south, out_north }) do signal_at(s, end_toward(r, -1, 0).out_signal_location) end
+  for _, r in ipairs({ in_south, in_north }) do signal_at(s, end_toward(r, 1, 0).out_signal_location) end
+
+  local p = plan(s, area(-45, -170, 20, 5))
+  check(#p.warnings == 0, "unexpected warnings: " .. serpent.line(p.warnings))
+  check(p.stats.clusters == 1, "expected one junction zone, got " .. p.stats.clusters)
+  local entries = count(p.placements, function(pl) return pl.role == "entry" end)
+  local exits = count(p.placements, function(pl) return pl.role == "exit" end)
+  check(entries == 4 and exits == 4, string.format("expected 4 entries/4 exits, got %d/%d", entries, exits))
+  for _, pl in ipairs(p.placements) do
+    check((pl.kind == "chain") == (pl.role == "entry"), pl.role .. " placement is a " .. pl.kind .. " signal")
+  end
+  for i, a in ipairs(p.placements) do
+    for j = i + 1, #p.placements do
+      local b = p.placements[j]
+      local dx, dy = a.position.x - b.position.x, a.position.y - b.position.y
+      check(a.direction ~= b.direction or dx * dx + dy * dy > 16,
+        "signals clumped at " .. serpent.line(a.position) .. " and " .. serpent.line(b.position))
+    end
+  end
+  check_buildable(s, p)
+end
+
 cases.station_stacker = function()
   local s = new_surface("stacker")
   local rails = line(s, 1, 0, 90)
@@ -440,7 +488,7 @@ cases.instant_mode = function()
 end
 
 local CASE_ORDER = {
-  "straight_line", "fork_merge", "crossing", "station_stacker",
+  "straight_line", "fork_merge", "crossing", "t_junction_crossing_curves", "station_stacker",
   "two_way_skipped", "edge_signals_kept", "elevated_line",
   "two_way_spur", "double_track_drive_side", "train_direction",
   "bot_mode", "instant_mode",

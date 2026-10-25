@@ -121,10 +121,66 @@ local function stop_distances(ctx, path)
   return result
 end
 
+-- The cluster a path leaves from (paths starting at an exit only).
+local function start_cluster(ctx, path)
+  local back = ctx.graph.ends[path.start][rail_graph.other_end(ctx.toward[path.start])]
+  return ctx.cluster_of[back.neighbours[1].index]
+end
+
+-- A cluster feeds a station (it is a stacker merge) when every path leaving
+-- it reaches a train stop within two train lengths. A merge followed by a
+-- long line that happens to end at a terminus is an ordinary junction.
+local function station_feeding(ctx, paths)
+  local feeds = {}
+  for _, path in ipairs(paths) do
+    if path.start_kind == "exit" then
+      local c = start_cluster(ctx, path)
+      local first_stop = stop_distances(ctx, path)[1]
+      local reaches_stop = first_stop ~= nil and first_stop <= 2 * ctx.train_length
+      feeds[c] = reaches_stop and (feeds[c] ~= false)
+    end
+  end
+  return feeds
+end
+
+-- Junctions closer than a train length form one zone: the short track
+-- between them joins both clusters, so trains chain through instead of
+-- stopping in a block they do not fit. Stacker lanes into a station-feeding
+-- cluster stay separate (they get rail signals at their exits), but a gap
+-- shorter than half a train is too short to be a waiting lane.
+-- Merges one such gap per call (cluster ids change, so paths must be
+-- rebuilt); returns true when it merged something.
+local function merge_short_gaps(ctx, paths, feeds_station)
+  for _, path in ipairs(paths) do
+    if path.start_kind == "exit" and path.end_kind == "entry"
+      and path.length < ctx.train_length
+      and (path.length < ctx.train_length / 2 or not feeds_station[path.end_cluster]) then
+      local from, to = start_cluster(ctx, path), path.end_cluster
+      for i, c in pairs(ctx.cluster_of) do
+        if c == to then ctx.cluster_of[i] = from end
+      end
+      for _, r in ipairs(path.rails) do ctx.cluster_of[r] = from end
+      return true
+    end
+  end
+  return false
+end
+
+local function count_clusters(cluster_of, n)
+  local ids, count = {}, 0
+  for i = 1, n do
+    local c = cluster_of[i]
+    if c and not ids[c] then count = count + 1; ids[c] = true end
+  end
+  return count
+end
+
 local function new_placements(protected)
   local list, keys = {}, {}
   local placements = { list = list }
-  function placements.add(kind, loc)
+  -- role: "entry" | "exit" | "stacker_exit" (junction transitions),
+  -- "mainline" | "loop" (block splits on plain track)
+  function placements.add(kind, loc, role)
     local key = rail_graph.location_key(loc)
     if keys[key] or protected[key] then return end
     keys[key] = true
@@ -133,6 +189,7 @@ local function new_placements(protected)
       position = copy_position(loc.position),
       direction = loc.direction,
       rail_layer = loc.rail_layer,
+      role = role,
     }
   end
   return placements
@@ -152,14 +209,14 @@ local function place_mainline(ctx, path, placements)
   if path.end_kind == "loop" then
     -- Close the loop at its starting point so the loop has a fixed origin.
     local r = path.rails[#path.rails]
-    placements.add("rail", ctx.graph.ends[r][ctx.toward[r]].out_loc)
+    placements.add("rail", ctx.graph.ends[r][ctx.toward[r]].out_loc, "loop")
   end
   local last = 0
   for k = 1, last_index do
     local d = path.dists[k]
     if d - last >= L and (not needs_room or path.length - d >= L) and not near_stop(d) then
       local r = path.rails[k]
-      placements.add("rail", ctx.graph.ends[r][ctx.toward[r]].out_loc)
+      placements.add("rail", ctx.graph.ends[r][ctx.toward[r]].out_loc, "mainline")
       last = d
     end
   end
@@ -185,7 +242,7 @@ function M.plan(surface, force, area, opts)
 
   local processed = {}
   for i = 1, #rails do processed[i] = status[i] == "one_way" end
-  local cluster_of, cluster_count = clusters.find(graph, processed)
+  local cluster_of = clusters.find(graph, processed)
 
   local stop_rails, plan_stops = {}, {}
   for _, stop in ipairs(stops) do
@@ -213,26 +270,16 @@ function M.plan(surface, force, area, opts)
 
   local ctx = {
     graph = graph, toward = toward, processed = processed, cluster_of = cluster_of,
-    stop_rails = stop_rails, train_length = train_length, visited = {},
+    stop_rails = stop_rails, train_length = train_length,
   }
-  local paths = find_paths(ctx)
-
-  -- A cluster feeds a station when every path leaving it reaches a train stop.
-  local feeds_station = {}
-  local has_exit = {}
-  for _, path in ipairs(paths) do
-    if path.start_kind == "exit" then
-      local back = graph.ends[path.start][rail_graph.other_end(toward[path.start])]
-      local c = cluster_of[back.neighbours[1].index]
-      local reaches_stop = #stop_distances(ctx, path) > 0
-      if not has_exit[c] then
-        has_exit[c] = true
-        feeds_station[c] = reaches_stop
-      else
-        feeds_station[c] = feeds_station[c] and reaches_stop
-      end
-    end
+  local paths, feeds_station
+  while true do
+    ctx.visited = {}
+    paths = find_paths(ctx)
+    feeds_station = station_feeding(ctx, paths)
+    if not merge_short_gaps(ctx, paths, feeds_station) then break end
   end
+  local cluster_count = count_clusters(cluster_of, #rails)
 
   local placements = new_placements(protected)
 
@@ -244,9 +291,13 @@ function M.plan(surface, force, area, opts)
         for _, nb in ipairs(info.neighbours) do
           local cj = cluster_of[nb.index]
           if not cluster_of[i] and cj then
-            placements.add(feeds_station[cj] and "rail" or "chain", info.out_loc)
+            if feeds_station[cj] then
+              placements.add("rail", info.out_loc, "stacker_exit")
+            else
+              placements.add("chain", info.out_loc, "entry")
+            end
           elseif cluster_of[i] and not cj then
-            placements.add("rail", info.out_loc)
+            placements.add("rail", info.out_loc, "exit")
           end
         end
       end

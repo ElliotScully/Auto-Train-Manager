@@ -42,6 +42,71 @@ local function spot_check(surface, force, placements)
   end
 end
 
+-- Two straight rails: the tiniest gap between two junction pieces.
+local CLUMP_DISTANCE = 4
+local EXPECTED_KIND = { entry = "chain", exit = "rail", stacker_exit = "rail", mainline = "rail", loop = "rail" }
+-- Signals sharing a joint on purpose: the inputs of a merge, the branches of a fork.
+local SAME_JOINT_ROLES = { entry = "merge", stacker_exit = "merge", exit = "fork" }
+
+-- A signal faces oncoming trains, so travel runs against its direction.
+local function travel_vector(direction)
+  local angle = direction * math.pi / 8
+  return -math.sin(angle), math.cos(angle)
+end
+
+-- Two signals this close for the same travel direction are a clump unless
+-- they share a merge/fork joint, or they enter and leave one small junction
+-- (a crossing or merge a rail or two long: the entry comes first along travel).
+local function is_clump(a, b)
+  local dx, dy = b.position.x - a.position.x, b.position.y - a.position.y
+  if dx * dx + dy * dy > CLUMP_DISTANCE * CLUMP_DISTANCE or a.direction ~= b.direction then return false end
+  local joint = SAME_JOINT_ROLES[a.role]
+  if joint and joint == SAME_JOINT_ROLES[b.role] then return false end
+  local tx, ty = travel_vector(a.direction)
+  local ahead = dx * tx + dy * ty -- > 0 when b is downstream of a
+  local INTO = { entry = true, stacker_exit = true }
+  if (INTO[a.role] and b.role == "exit" and ahead > 0)
+    or (a.role == "exit" and INTO[b.role] and ahead < 0) then
+    return false
+  end
+  return true
+end
+
+-- Invariants of the layout after the plan is applied: placement kinds match
+-- their roles (chain in, rail out) and no clumps. Returns the violation count.
+local function check_invariants(surface, force, plan)
+  local violations = 0
+  local signals = {}
+  for _, pl in ipairs(plan.placements) do
+    signals[#signals + 1] = { kind = pl.kind, role = pl.role, position = pl.position, direction = pl.direction }
+    if EXPECTED_KIND[pl.role] ~= pl.kind then
+      violations = violations + 1
+      out("violation kind", pl.kind, "for role", tostring(pl.role), "at", fmt(pl.position))
+    end
+  end
+  local removed = {}
+  for _, e in ipairs(plan.removals) do removed[e.unit_number] = true end
+  for _, e in ipairs(surface.find_entities_filtered{ area = plan.area, type = rail_graph.SIGNAL_TYPES, force = force }) do
+    if not removed[e.unit_number] then
+      signals[#signals + 1] = { kind = e.type == "rail-chain-signal" and "chain" or "rail", role = "existing",
+        position = e.position, direction = e.direction }
+    end
+  end
+  table.sort(signals, function(a, b) return a.position.x < b.position.x end)
+  for i = 1, #signals do
+    local a = signals[i]
+    for j = i + 1, #signals do
+      local b = signals[j]
+      if b.position.x - a.position.x > CLUMP_DISTANCE then break end
+      if is_clump(a, b) then
+        violations = violations + 1
+        out("violation clump", a.kind .. "/" .. tostring(a.role), fmt(a.position), b.kind .. "/" .. tostring(b.role), fmt(b.position), "dir", a.direction)
+      end
+    end
+  end
+  return violations
+end
+
 local function check_surface(surface, force)
   local all = surface.find_entities_filtered{ type = rail_graph.RAIL_TYPES, force = force }
   if #all == 0 then return end
@@ -72,6 +137,7 @@ local function check_surface(surface, force)
       out("two_way_at", fmt(box.left_top), "to", fmt(box.right_bottom), "rails", #(w.rails or {}))
     end
   end
+  out("invariant_violations", check_invariants(surface, force, plan))
   spot_check(surface, force, plan.placements)
 end
 

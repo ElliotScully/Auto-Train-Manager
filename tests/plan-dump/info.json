@@ -1,0 +1,8 @@
+{
+  "name": "atm-plan-dump",
+  "version": "0.0.1",
+  "title": "ATM plan dump",
+  "author": "auto-train-manager tests",
+  "factorio_version": "2.1",
+  "dependencies": ["auto-train-manager"]
+}
