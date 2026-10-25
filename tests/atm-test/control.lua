@@ -1,0 +1,273 @@
+-- Headless test cases. Each case builds a layout on its own surface, plans it
+-- through the remote interface and checks the important properties.
+local FRONT = defines.rail_direction.front
+local BACK = defines.rail_direction.back
+local NORTH = defines.direction.north
+local L = 30
+
+local force
+
+local function new_surface(name)
+  local surface = game.create_surface("atm-" .. name, { width = 512, height = 512 })
+  surface.request_to_generate_chunks({ 0, 0 }, 8)
+  surface.force_generate_chunk_requests()
+  return surface
+end
+
+local function create(surface, spec)
+  spec.force = force
+  local entity = surface.create_entity(spec)
+  assert(entity, "failed to create " .. spec.name .. " at " .. serpent.line(spec.position))
+  return entity
+end
+
+-- North-bound straight line of `count` rails starting south of y = y0.
+local function line(surface, x, y0, count, name)
+  local rails = {}
+  for k = 1, count do
+    rails[k] = create(surface, { name = name or "straight-rail", position = { x, y0 - 2 * k + 1 }, direction = NORTH })
+  end
+  return rails
+end
+
+local function signal_at(surface, loc, name)
+  return create(surface, { name = name or "rail-signal", position = loc.position, direction = loc.direction, rail_layer = loc.rail_layer })
+end
+
+-- The rail end whose location is furthest along (dx, dy).
+local function end_toward(rail, dx, dy)
+  local f, b = rail.get_rail_end(FRONT), rail.get_rail_end(BACK)
+  local function score(e) return e.location.position.x * dx + e.location.position.y * dy end
+  if score(f) >= score(b) then return f end
+  return b
+end
+
+-- Extends from a rail end by one piece: turn = 0 straight, -1 left, +1 right.
+local function extend(surface, rail_end, turn)
+  local want = (rail_end.location.direction + turn) % 16
+  for _, ext in ipairs(rail_end.get_rail_extensions("rail")) do
+    if ext.goal.direction == want and ext.name ~= "rail-ramp" then
+      local rail = create(surface, { name = ext.name, position = ext.position, direction = ext.direction })
+      for _, e in ipairs({ FRONT, BACK }) do
+        local re = rail.get_rail_end(e)
+        local p = re.location.position
+        if p.x == ext.goal.position.x and p.y == ext.goal.position.y then return re, rail end
+      end
+    end
+  end
+  error("no extension for turn " .. turn)
+end
+
+local function extend_all(surface, rail_end, turns)
+  for _, t in ipairs(turns) do rail_end = extend(surface, rail_end, t) end
+  return rail_end
+end
+
+-- Builds a parallel lane to the right of a north-bound mainline: forks at
+-- `fork_end`, runs `lane_rails` straight pieces, merges back. Returns the
+-- merge joint position.
+local function bypass(surface, fork_end, lane_rails)
+  local e = extend_all(surface, fork_end, { 1, 1, -1, -1 })
+  for _ = 1, lane_rails do e = extend(surface, e, 0) end
+  e = extend_all(surface, e, { -1, -1, 1, 1 })
+  return e.location.position
+end
+
+local function area(x0, y0, x1, y1) return { left_top = { x = x0, y = y0 }, right_bottom = { x = x1, y = y1 } } end
+
+local function plan(surface, a, length)
+  return remote.call("auto-train-manager", "plan", surface.index, force.name, a, length or L)
+end
+
+local function count(list, pred)
+  local n = 0
+  for _, v in ipairs(list) do if pred(v) then n = n + 1 end end
+  return n
+end
+
+local function has_warning(p, kind)
+  return count(p.warnings, function(w) return w.kind == kind end) > 0
+end
+
+local function check(cond, msg)
+  if not cond then error(msg, 2) end
+end
+
+-- Every planned placement must be buildable.
+local function check_buildable(surface, p)
+  for _, e in ipairs(p.removals) do e.destroy() end
+  for _, pl in ipairs(p.placements) do
+    local name = pl.kind == "chain" and "rail-chain-signal" or "rail-signal"
+    local ok = surface.create_entity{ name = name, position = pl.position, direction = pl.direction, rail_layer = pl.rail_layer, force = force }
+    check(ok, "placement not buildable at " .. serpent.line(pl.position))
+  end
+end
+
+local function check_spacing(placements, label)
+  table.sort(placements, function(a, b) return a.position.y > b.position.y end)
+  for k = 2, #placements do
+    local gap = placements[k - 1].position.y - placements[k].position.y
+    check(gap >= L - 0.01 and gap <= L + 2.01, label .. ": spacing " .. gap)
+  end
+end
+
+-- Placements within 10 tiles of a junction joint at y. The lines run north,
+-- so entry signals sit upstream (larger y) and must be `entry_kind`; exit
+-- signals sit downstream and must be rail signals.
+local function check_junction(p, jy, entry_kind, entries, exits, label)
+  local n_in, n_out = 0, 0
+  for _, pl in ipairs(p.placements) do
+    local dy = pl.position.y - jy
+    if math.abs(dy) <= 10 then
+      if dy > 0 then
+        n_in = n_in + 1
+        check(pl.kind == entry_kind, label .. ": entry at y=" .. pl.position.y .. " is " .. pl.kind)
+      else
+        n_out = n_out + 1
+        check(pl.kind == "rail", label .. ": exit at y=" .. pl.position.y .. " is " .. pl.kind)
+      end
+    end
+  end
+  check(n_in == entries and n_out == exits,
+    string.format("%s: expected %d entries/%d exits, got %d/%d", label, entries, exits, n_in, n_out))
+end
+
+local cases = {}
+
+cases.straight_line = function()
+  local s = new_surface("straight")
+  local rails = line(s, 1, 0, 100)
+  signal_at(s, rails[1].get_rail_end(FRONT).out_signal_location)
+  local p = plan(s, area(-5, -205, 5, 5))
+  check(#p.removals == 1, "existing interior signal should be removed, got " .. #p.removals)
+  check(#p.placements >= 5, "too few mainline signals: " .. #p.placements)
+  check(count(p.placements, function(pl) return pl.kind == "rail" and pl.position.x > 1 end) == #p.placements,
+    "mainline signals must be rail signals on the right of travel")
+  check_spacing(p.placements, "straight")
+  check_buildable(s, p)
+end
+
+cases.fork_merge = function()
+  local s = new_surface("fork")
+  local rails = line(s, 1, 0, 80)
+  signal_at(s, rails[1].get_rail_end(FRONT).out_signal_location)
+  local fork_y = -40
+  local merge = bypass(s, rails[20].get_rail_end(FRONT), 20)
+  check(merge.x == 1, "bypass did not return to the mainline: " .. serpent.line(merge))
+  local p = plan(s, area(-10, -170, 20, 5))
+  check(p.stats.clusters == 2, "expected 2 clusters, got " .. p.stats.clusters)
+  check_junction(p, fork_y, "chain", 1, 2, "fork")
+  check_junction(p, merge.y, "chain", 2, 1, "merge")
+  check(not has_warning(p, "short_exit"), "unexpected short_exit")
+  check_buildable(s, p)
+end
+
+cases.crossing = function()
+  local s = new_surface("crossing")
+  local ns = line(s, 1, 0, 50)
+  signal_at(s, ns[1].get_rail_end(FRONT).out_signal_location)
+  local ew = {}
+  for k = 1, 50 do
+    ew[k] = create(s, { name = "straight-rail", position = { -49 + 2 * (k - 1), -49 }, direction = defines.direction.east })
+  end
+  signal_at(s, end_toward(ew[1], 1, 0).out_signal_location)
+  local p = plan(s, area(-55, -105, 55, 5))
+  check(p.stats.clusters == 1, "expected 1 crossing cluster, got " .. p.stats.clusters)
+  local near = {}
+  for _, pl in ipairs(p.placements) do
+    if math.abs(pl.position.x - 1) <= 6 and math.abs(pl.position.y + 49) <= 6 then near[#near + 1] = pl end
+  end
+  check(count(near, function(pl) return pl.kind == "chain" end) == 2, "expected 2 chain signals into the crossing")
+  check(count(near, function(pl) return pl.kind == "rail" end) == 2, "expected 2 rail signals out of the crossing")
+  check_buildable(s, p)
+end
+
+cases.station_stacker = function()
+  local s = new_surface("stacker")
+  local rails = line(s, 1, 0, 90)
+  signal_at(s, rails[1].get_rail_end(FRONT).out_signal_location)
+  local fork_y = -20
+  local merge = bypass(s, rails[10].get_rail_end(FRONT), 3)
+  -- Station 40 tiles after the merge; the line dead-ends further north.
+  local stop_rail_y = merge.y - 41
+  create(s, { name = "train-stop", position = { 3, stop_rail_y }, direction = NORTH })
+  -- Lanes are about 38 tiles long, shorter than this train.
+  local length = 50
+  local p = plan(s, area(-10, -185, 20, 5), length)
+  check_junction(p, fork_y, "chain", 1, 2, "stacker fork")
+  -- Stacker lane exits (merge entries) are rail signals.
+  check_junction(p, merge.y, "rail", 2, 1, "stacker merge")
+  check(has_warning(p, "short_stacker_lane"), "short stacker lanes should be warned")
+  local stop_end = stop_rail_y - 1
+  for _, pl in ipairs(p.placements) do
+    local before = pl.position.y - stop_end
+    check(not (before > 0.5 and before < length and pl.position.y < merge.y - 3),
+      "mainline signal within L before the station at y=" .. pl.position.y)
+  end
+  check_buildable(s, p)
+end
+
+cases.two_way_skipped = function()
+  local s = new_surface("twoway")
+  local rails = line(s, 1, 0, 40)
+  local e = rails[10].get_rail_end(FRONT)
+  signal_at(s, e.out_signal_location)
+  signal_at(s, e.in_signal_location)
+  local p = plan(s, area(-5, -85, 5, 5))
+  check(#p.placements == 0 and #p.removals == 0, "two-way track must be left untouched")
+  check(#p.rails == 0, "two-way rails must not be processed")
+  check(has_warning(p, "two_way"), "two_way warning missing")
+end
+
+cases.edge_signals_kept = function()
+  local s = new_surface("edge")
+  local rails = line(s, 1, 0, 100)
+  -- Selection covers rails 26..75; joints at y=-50 and y=-150 are edges.
+  local low = signal_at(s, rails[25].get_rail_end(FRONT).out_signal_location)
+  local high = signal_at(s, rails[75].get_rail_end(FRONT).out_signal_location)
+  local mid = signal_at(s, rails[45].get_rail_end(FRONT).out_signal_location)
+  local p = plan(s, area(-5, -150, 5, -50))
+  for _, r in ipairs(p.removals) do
+    check(r ~= low and r ~= high, "edge signal scheduled for removal")
+  end
+  check(count(p.removals, function(r) return r == mid end) == 1, "interior signal should be removed")
+  for _, pl in ipairs(p.placements) do
+    check(pl.position.y < -50.5 and pl.position.y > -149.5, "placement at the selection edge: y=" .. pl.position.y)
+  end
+  check(#p.placements >= 2, "expected mainline signals between the edges")
+  check_buildable(s, p)
+  check(low.valid and high.valid, "edge signals destroyed")
+end
+
+cases.elevated_line = function()
+  local s = new_surface("elevated")
+  local rails = line(s, 1, 0, 60, "elevated-straight-rail")
+  signal_at(s, rails[1].get_rail_end(FRONT).out_signal_location)
+  local p = plan(s, area(-5, -125, 5, 5))
+  check(#p.placements >= 3, "too few elevated mainline signals: " .. #p.placements)
+  check(count(p.placements, function(pl) return pl.rail_layer == defines.rail_layer.elevated end) == #p.placements,
+    "elevated placements must be on the elevated layer")
+  check_spacing(p.placements, "elevated")
+  check_buildable(s, p)
+end
+
+local CASE_ORDER = {
+  "straight_line", "fork_merge", "crossing", "station_stacker",
+  "two_way_skipped", "edge_signals_kept", "elevated_line",
+}
+
+local ran = false
+script.on_event(defines.events.on_tick, function()
+  if ran then return end
+  ran = true
+  force = game.forces.player
+  for _, name in ipairs(CASE_ORDER) do
+    local ok, err = pcall(cases[name])
+    if ok then
+      print("ATM-TEST PASS " .. name)
+    else
+      print("ATM-TEST FAIL " .. name .. ": " .. tostring(err))
+    end
+  end
+  print("ATM-TEST DONE")
+end)

@@ -1,0 +1,9 @@
+{
+  "name": "atm-test",
+  "version": "0.1.0",
+  "title": "Auto Train Manager tests",
+  "author": "dark",
+  "factorio_version": "2.1",
+  "dependencies": ["base", "auto-train-manager", "elevated-rails"],
+  "description": "Headless test cases for Auto Train Manager. Not for gameplay."
+}
