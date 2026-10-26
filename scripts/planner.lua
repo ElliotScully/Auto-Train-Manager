@@ -332,6 +332,150 @@ local function grow_clusters(ctx, spot_for)
   return sub_of
 end
 
+-- Rails closer than this (centre lines), away from a joint they share,
+-- overlap: the engine puts overlapping and crossing rails in one block.
+local OVERLAP = 1.2
+local SHARED_JOINT_RADIUS = 1.5
+
+local function segments_distance(a, b, c, d)
+  local function cross(o, p, q) return (p.x - o.x) * (q.y - o.y) - (p.y - o.y) * (q.x - o.x) end
+  local d1, d2, d3, d4 = cross(a, b, c), cross(a, b, d), cross(c, d, a), cross(c, d, b)
+  if ((d1 > 0) ~= (d2 > 0)) and ((d3 > 0) ~= (d4 > 0)) then return 0 end
+  return math.min(segment_distance(a, c, d), segment_distance(b, c, d),
+    segment_distance(c, a, b), segment_distance(d, a, b))
+end
+
+local function near_any(p, joints)
+  for _, j in ipairs(joints) do
+    if (p.x - j.x) ^ 2 + (p.y - j.y) ^ 2 < SHARED_JOINT_RADIUS ^ 2 then return true end
+  end
+  return false
+end
+
+-- True when rails i and j overlap or cross away from joints they share.
+local function rails_overlap(graph, shapes, i, j)
+  local shared = {}
+  for _, ei in ipairs(rail_graph.ENDS) do
+    for _, ej in ipairs(rail_graph.ENDS) do
+      local p, q = graph.ends[i][ei].location.position, graph.ends[j][ej].location.position
+      if math.abs(p.x - q.x) < 0.01 and math.abs(p.y - q.y) < 0.01 then shared[#shared + 1] = p end
+    end
+  end
+  local a, b = shapes[i], shapes[j]
+  for k = 1, #a - 1 do
+    if not (near_any(a[k], shared) and near_any(a[k + 1], shared)) then
+      for m = 1, #b - 1 do
+        if not (near_any(b[m], shared) and near_any(b[m + 1], shared))
+          and segments_distance(a[k], a[k + 1], b[m], b[m + 1]) < OVERLAP then
+          return true
+        end
+      end
+    end
+  end
+  return false
+end
+
+-- Straight shapes are subdivided so the shared-joint exclusion stays local.
+local function fine_shape(graph, i)
+  local a, b = graph.ends[i][rail_graph.ENDS[1]].location, graph.ends[i][rail_graph.ENDS[2]].location
+  local shape = clusters.rail_shape(a, b)
+  if #shape > 2 then return shape end
+  local points = {}
+  for k = 0, 4 do
+    local t = k / 4
+    points[#points + 1] = { x = a.position.x + (b.position.x - a.position.x) * t,
+      y = a.position.y + (b.position.y - a.position.y) * t }
+  end
+  return points
+end
+
+-- The engine's rail blocks once `placements` are built: rails join across
+-- every joint without a signal, and rails that overlap or cross (in or next
+-- to a junction zone) share a block. Returns find(i) -> block root.
+local function model_blocks(ctx, placements)
+  local graph, processed = ctx.graph, ctx.processed
+  local n = #graph.rails
+  local parent = {}
+  for i = 1, n do parent[i] = i end
+  local function find(i)
+    while parent[i] ~= i do parent[i] = parent[parent[i]]; i = parent[i] end
+    return i
+  end
+  local function union(i, j) parent[find(i)] = find(j) end
+
+  local signal_joints = {}
+  for _, p in ipairs(placements) do
+    signal_joints[string.format("%.2f,%.2f,%d", p.joint.position.x, p.joint.position.y, p.rail_layer)] = true
+  end
+  for i = 1, n do
+    if processed[i] then
+      for _, rail_end in ipairs(rail_graph.ENDS) do
+        local info = graph.ends[i][rail_end]
+        local key = string.format("%.2f,%.2f,%d", info.location.position.x, info.location.position.y, info.location.rail_layer)
+        if not signal_joints[key] then
+          for _, nb in ipairs(info.neighbours) do
+            if nb.index and processed[nb.index] then union(i, nb.index) end
+          end
+        end
+      end
+    end
+  end
+
+  -- Overlaps: only rails in a zone or touching one can overlap another.
+  local near_zone, shapes, buckets = {}, {}, {}
+  for i = 1, n do
+    if processed[i] and ctx.cluster_of[i] then
+      near_zone[i] = true
+      for _, rail_end in ipairs(rail_graph.ENDS) do
+        for _, nb in ipairs(graph.ends[i][rail_end].neighbours) do
+          if nb.index and processed[nb.index] then near_zone[nb.index] = true end
+        end
+      end
+    end
+  end
+  local CELL = 4
+  for i = 1, n do
+    if near_zone[i] then
+      shapes[i] = fine_shape(graph, i)
+      local seen = {}
+      for _, p in ipairs(shapes[i]) do
+        local key = math.floor(p.x / CELL) .. "," .. math.floor(p.y / CELL)
+        if not seen[key] then
+          seen[key] = true
+          buckets[key] = buckets[key] or {}
+          table.insert(buckets[key], i)
+        end
+      end
+    end
+  end
+  local checked = {}
+  local keys = {}
+  for key in pairs(buckets) do keys[#keys + 1] = key end
+  table.sort(keys)
+  for _, key in ipairs(keys) do
+    local cx, cy = key:match("^(-?%d+),(-?%d+)$")
+    cx, cy = tonumber(cx), tonumber(cy)
+    for dx = 0, 1 do
+      for dy = -1, 1 do
+        if dx == 1 or dy >= 0 then
+          for _, i in ipairs(buckets[key]) do
+            for _, j in ipairs(buckets[(cx + dx) .. "," .. (cy + dy)] or {}) do
+              local layer_i = graph.ends[i][rail_graph.ENDS[1]].location.rail_layer
+              local layer_j = graph.ends[j][rail_graph.ENDS[1]].location.rail_layer
+              local pair = i < j and (i .. "," .. j) or (j .. "," .. i)
+              if i ~= j and not checked[pair] and layer_i == layer_j and find(i) ~= find(j) then
+                checked[pair] = true
+                if rails_overlap(graph, shapes, i, j) then union(i, j) end
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+  return find
+end
+
 local function count_clusters(cluster_of, n)
   local ids, count = {}, 0
   for i = 1, n do
@@ -348,7 +492,8 @@ local function new_placements(protected)
   -- "internal" (between junctions of one zone),
   -- "mainline" | "loop" (block splits on plain track)
   -- joint: the rail end location the signal guards trains leaving through.
-  function placements.add(kind, loc, role, joint)
+  -- sides: rail index and the rail indexes past the joint (internal splits).
+  function placements.add(kind, loc, role, joint, sides)
     local key = rail_graph.location_key(loc)
     if keys[key] or protected[key] then return end
     keys[key] = true
@@ -359,6 +504,7 @@ local function new_placements(protected)
       rail_layer = loc.rail_layer,
       role = role,
       joint = { position = copy_position(joint.position), direction = joint.direction },
+      sides = sides,
     }
   end
   return placements
@@ -481,7 +627,12 @@ function M.plan(surface, force, area, opts)
           end
         end
         local loc = kind and spot_for(info)
-        if loc then placements.add(kind, loc, role, info.location) end
+        local sides
+        if role == "internal" then
+          sides = { i }
+          for _, nb in ipairs(info.neighbours) do sides[#sides + 1] = nb.index end
+        end
+        if loc then placements.add(kind, loc, role, info.location, sides) end
       end
     end
   end
@@ -496,6 +647,24 @@ function M.plan(surface, force, area, opts)
       }
     end
   end
+
+  -- An internal split the engine would merge away (both sides end up in one
+  -- block because rails there overlap or cross) only adds a signal that
+  -- does nothing; drop it. Dropping one changes no block, so one pass does.
+  local block_of = model_blocks(ctx, placements.list)
+  local useful = {}
+  for _, p in ipairs(placements.list) do
+    local keep = true
+    if p.role == "internal" then
+      keep = false
+      for k = 2, #p.sides do
+        if block_of(p.sides[k]) ~= block_of(p.sides[1]) then keep = true end
+      end
+    end
+    if keep then useful[#useful + 1] = p end
+    p.sides = nil
+  end
+  placements.list = useful
 
   -- Existing signals on interior transitions are removed unless reused as-is.
   local candidates, seen = {}, {}
