@@ -280,9 +280,10 @@ cases.station_siding_in_zone = function()
   bypass(s, rails[10].get_rail_end(FRONT), 6)
   create(s, { name = "train-stop", position = { 11, -43 }, direction = NORTH })
   local p = plan(s, area(-10, -185, 25, 5), 60)
-  local on_siding = count(p.placements, function(pl) return pl.position.x > 4 and pl.position.x < 12 end)
+  -- By the joint each signal guards: the line's joints are at x = 1.
+  local on_siding = count(p.placements, function(pl) return pl.joint.position.x > 1.5 end)
   local on_line = count(p.placements, function(pl)
-    return pl.position.x < 4 and pl.position.y < -20 and pl.position.y > -70 end)
+    return pl.joint.position.x < 1.5 and pl.position.y < -20 and pl.position.y > -70 end)
   check(on_siding >= 2 and on_line >= 2, string.format(
     "siding and line need their own blocks: %d signals on the siding, %d on the line; %s",
     on_siding, on_line, serpent.line(p.placements)))

@@ -248,6 +248,25 @@ local function on_other_track(surface, loc, joint, shape_of)
   return false
 end
 
+-- True when the only things on a signal spot (besides rails) are signals
+-- or signal ghosts. Old signals there, facing another way, block
+-- can_place_entity, but every signal in the selection is removed (and a
+-- placement on one that stays is dropped later), so the spot is free.
+local SIGNAL_TYPE_SET = { ["rail-signal"] = true, ["rail-chain-signal"] = true }
+local function only_signals_at(surface, position)
+  local found = false
+  for _, e in ipairs(surface.find_entities_filtered { area = {
+      { position.x - 0.45, position.y - 0.45 }, { position.x + 0.45, position.y + 0.45 } } }) do
+    local t = e.type == "entity-ghost" and e.ghost_type or e.type
+    if SIGNAL_TYPE_SET[t] then
+      found = true
+    elseif not t:find("rail") then
+      return false
+    end
+  end
+  return found
+end
+
 -- End locations and polyline of a rail, cached in the job.
 local function shape_of(job, rail)
   local entry = job.spot_shapes[rail.unit_number]
@@ -276,10 +295,12 @@ local function spot_for(job, info)
     if not joint_covered(surface, info.location, shape) then
       for _, loc in ipairs({ info.out_loc, info.alt_out_loc }) do
         if loc and not on_other_track(surface, loc, info.location, shape)
-          and (loc.rail_layer ~= 0 or #rail_graph.signals_at(job.signals, loc) > 0 or surface.can_place_entity {
-            name = "rail-signal", position = loc.position, direction = loc.direction,
-            force = force, build_check_type = defines.build_check_type.script_ghost,
-          }) then
+          and (loc.rail_layer ~= 0 or #rail_graph.signals_at(job.signals, loc) > 0
+            or surface.can_place_entity {
+              name = "rail-signal", position = loc.position, direction = loc.direction,
+              force = force, build_check_type = defines.build_check_type.script_ghost,
+            }
+            or only_signals_at(surface, loc.position)) then
           cached = loc
           break
         end
@@ -341,7 +362,10 @@ end
 
 -- Rails closer than this (centre lines), away from a joint they share,
 -- overlap: the engine puts overlapping and crossing rails in one block.
-local OVERLAP = 1.2
+-- Calibrated on the test save: with every candidate split built, the model
+-- matches the engine on all of them for any value from 0.2 to 0.8 (1.2
+-- wrongly merged rails 1.0 apart, e.g. a curve running into a merge).
+local OVERLAP = 0.5
 local SHARED_JOINT_RADIUS = 1.5
 
 local function segments_distance(a, b, c, d)
