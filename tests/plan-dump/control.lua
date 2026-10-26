@@ -11,8 +11,9 @@ local function loc_json(loc)
   return string.format('{"x":%.3f,"y":%.3f,"d":%d,"l":%d}', loc.position.x, loc.position.y, loc.direction, loc.rail_layer)
 end
 
-local function signal_json(kind, role, position, direction)
-  return string.format('{"k":"%s","r":"%s","x":%.3f,"y":%.3f,"d":%d}', kind, role, position.x, position.y, direction)
+local function signal_json(kind, role, position, direction, joint)
+  local j = joint and string.format(',"jx":%.3f,"jy":%.3f,"jd":%d', joint.position.x, joint.position.y, joint.direction) or ""
+  return string.format('{"k":"%s","r":"%s","x":%.3f,"y":%.3f,"d":%d%s}', kind, role, position.x, position.y, direction, j)
 end
 
 local function dump(surface, force, plan)
@@ -23,13 +24,19 @@ local function dump(surface, force, plan)
   end
   local signals = {}
   for _, p in ipairs(plan.placements) do
-    signals[#signals + 1] = signal_json(p.kind, p.role or "", p.position, p.direction)
+    signals[#signals + 1] = signal_json(p.kind, p.role or "", p.position, p.direction, p.joint)
   end
-  -- Existing signals that stay (kept as-is, or at selection edges).
+  -- Existing signals the plan keeps because they already match a placement.
+  local kept = {}
+  for _, p in ipairs(plan.kept_placements) do
+    signals[#signals + 1] = signal_json(p.kind, p.role .. "=", p.position, p.direction, p.joint)
+    kept[string.format("%g,%g", p.position.x, p.position.y)] = true
+  end
+  -- Other existing signals that stay (at selection edges).
   local removed = {}
   for _, e in ipairs(plan.removals) do removed[e.unit_number] = true end
   for _, e in ipairs(surface.find_entities_filtered{ area = plan.area, type = rail_graph.SIGNAL_TYPES, force = force }) do
-    if not removed[e.unit_number] then
+    if not removed[e.unit_number] and not kept[string.format("%g,%g", e.position.x, e.position.y)] then
       signals[#signals + 1] = signal_json(e.type == "rail-chain-signal" and "chain" or "rail", "kept", e.position, e.direction)
     end
   end

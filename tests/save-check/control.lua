@@ -5,6 +5,7 @@ local rail_graph = require("__auto-train-manager__.scripts.rail_graph")
 local train_length = require("__auto-train-manager__.scripts.train_length")
 local direction = require("__auto-train-manager__.scripts.direction")
 local executor = require("__auto-train-manager__.scripts.executor")
+local clusters = require("__auto-train-manager__.scripts.clusters")
 
 local SAMPLES = 6
 
@@ -139,6 +140,29 @@ end
 -- travelling the way the planner says the rail runs.
 local pending_checks = {}
 
+local function segment_distance(p, a, b)
+  local dx, dy = b.x - a.x, b.y - a.y
+  local len2 = dx * dx + dy * dy
+  local t = len2 > 0 and math.max(0, math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2)) or 0
+  return math.sqrt((a.x + t * dx - p.x) ^ 2 + (a.y + t * dy - p.y) ^ 2)
+end
+
+-- Distance from a signal to the nearest centre line of a same-layer track
+-- that has no end at the signal's joint (signals sit 1.5 from their own).
+local function clearance(surface, pl)
+  local best = math.huge
+  for _, rail in ipairs(surface.find_entities_filtered{ position = pl.position, radius = 5, type = rail_graph.RAIL_TYPES }) do
+    local a = rail.get_rail_end(defines.rail_direction.front).location
+    local b = rail.get_rail_end(defines.rail_direction.back).location
+    local meets = dist2(a.position, pl.joint.position) < 1e-4 or dist2(b.position, pl.joint.position) < 1e-4
+    if a.rail_layer == pl.rail_layer and b.rail_layer == pl.rail_layer and not meets then
+      local shape = clusters.rail_shape(a, b)
+      for k = 1, #shape - 1 do best = math.min(best, segment_distance(pl.position, shape[k], shape[k + 1])) end
+    end
+  end
+  return best
+end
+
 local function signal_key(position, rail_layer)
   return string.format("%g,%g,%d", position.x, position.y, rail_layer)
 end
@@ -164,7 +188,7 @@ local function check_built(surface, force, plan, toward)
     end
     local planned = {}
     for _, pl in ipairs(plan.placements) do planned[signal_key(pl.position, pl.rail_layer)] = pl end
-    local built, turned, detached, wrong_way = 0, 0, 0, 0
+    local built, turned, detached, wrong_way, crowded = 0, 0, 0, 0, 0
     for _, e in ipairs(surface.find_entities_filtered{ area = scan, type = rail_graph.SIGNAL_TYPES, force = force }) do
       local pl = planned[signal_key(e.position, e.rail_layer)]
       if pl and not before[e.unit_number] then
@@ -173,6 +197,11 @@ local function check_built(surface, force, plan, toward)
         if e.direction ~= pl.direction then
           turned = turned + 1
           out("violation turned", label, fmt(e.position), pl.direction, "->", e.direction)
+        end
+        local room = clearance(surface, pl)
+        if room < 1.45 then
+          crowded = crowded + 1
+          out("violation on_other_track", label, fmt(e.position), string.format("%.2f", room))
         end
         local rails = e.get_connected_rails()
         if #rails == 0 then
@@ -203,7 +232,7 @@ local function check_built(surface, force, plan, toward)
       end
     end
     out("built", built, "of", #plan.placements, "place_failed", failed, "turned", turned,
-      "detached", detached, "wrong_way", wrong_way)
+      "detached", detached, "wrong_way", wrong_way, "on_other_track", crowded)
   end
 end
 

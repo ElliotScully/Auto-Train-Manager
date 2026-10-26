@@ -251,8 +251,10 @@ cases.station_stacker = function()
   -- Station 40 tiles after the merge; the line dead-ends further north.
   local stop_rail_y = merge.y - 41
   create(s, { name = "train-stop", position = { 3, stop_rail_y }, direction = NORTH })
-  -- Lanes are about 38 tiles long, shorter than this train.
-  local length = 50
+  -- Lanes are about 24 tiles between usable joints (the joints where the
+  -- bypass curves leave and rejoin cannot take signals): shorter than this
+  -- train, but longer than half of it, so they stay stacker lanes.
+  local length = 40
   local p = plan(s, area(-10, -185, 20, 5), length)
   check_junction(p, fork_y, "chain", 1, 2, "stacker fork")
   -- Stacker lane exits (merge entries) are rail signals.
