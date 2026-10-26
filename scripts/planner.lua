@@ -181,10 +181,12 @@ local function merge_short_gaps(ctx, paths, feeds_station)
   return false
 end
 
--- A rail passing within this distance of a joint at an angle covers it.
--- Track running parallel (a neighbouring line) never covers a joint.
-local COVER_DISTANCE = 2
-local PARALLEL_SINE = 0.09 -- about 5 degrees
+-- A rail passing within this distance of a joint (without joining it there)
+-- covers it. Parallel track is at least 2 tiles away, so it never counts.
+-- Measured on a real save (distances come in a few fixed values): the
+-- engine attaches a signal when the nearest such rail is 1.0 tiles or more
+-- from the joint, and not at 0.96 or less.
+local COVER_DISTANCE = 0.98
 -- Signals sit 1.5 tiles beside their own track. One this close to the
 -- centre line of a track that does not meet at its joint stands on or
 -- against that track: the engine allows it, but it reads as guarding the
@@ -197,14 +199,6 @@ local function segment_distance(p, a, b)
   local t = len2 > 0 and math.max(0, math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2)) or 0
   local x, y = a.x + t * dx - p.x, a.y + t * dy - p.y
   return math.sqrt(x * x + y * y)
-end
-
-local function at_angle(a, b, direction)
-  local angle = direction * math.pi / 8
-  local ux, uy = math.sin(angle), -math.cos(angle)
-  local dx, dy = b.x - a.x, b.y - a.y
-  local len = math.sqrt(dx * dx + dy * dy)
-  return len > 0 and math.abs(dx * uy - dy * ux) / len > PARALLEL_SINE
 end
 
 -- True when a rail on the same layer passes over the joint without joining
@@ -221,8 +215,7 @@ local function joint_covered(surface, joint, shape_of)
     local ends_here = joins(a) or joins(b)
     if a.rail_layer == joint.rail_layer and b.rail_layer == joint.rail_layer and not ends_here then
       for k = 1, #shape - 1 do
-        if segment_distance(p, shape[k], shape[k + 1]) < COVER_DISTANCE
-          and at_angle(shape[k], shape[k + 1], joint.direction) then
+        if segment_distance(p, shape[k], shape[k + 1]) < COVER_DISTANCE then
           return true
         end
       end
@@ -389,39 +382,12 @@ local function fine_shape(graph, i)
   return points
 end
 
--- The engine's rail blocks once `placements` are built: rails join across
--- every joint without a signal, and rails that overlap or cross (in or next
--- to a junction zone) share a block. Returns find(i) -> block root.
-local function model_blocks(ctx, placements)
+-- Overlapping rail pairs (in or next to a junction zone), found once:
+-- { i, j, crossing } where crossing means the two share no joint (a real
+-- crossing, rather than a fork or merge peeling apart).
+local function overlap_pairs(ctx)
   local graph, processed = ctx.graph, ctx.processed
   local n = #graph.rails
-  local parent = {}
-  for i = 1, n do parent[i] = i end
-  local function find(i)
-    while parent[i] ~= i do parent[i] = parent[parent[i]]; i = parent[i] end
-    return i
-  end
-  local function union(i, j) parent[find(i)] = find(j) end
-
-  local signal_joints = {}
-  for _, p in ipairs(placements) do
-    signal_joints[string.format("%.2f,%.2f,%d", p.joint.position.x, p.joint.position.y, p.rail_layer)] = true
-  end
-  for i = 1, n do
-    if processed[i] then
-      for _, rail_end in ipairs(rail_graph.ENDS) do
-        local info = graph.ends[i][rail_end]
-        local key = string.format("%.2f,%.2f,%d", info.location.position.x, info.location.position.y, info.location.rail_layer)
-        if not signal_joints[key] then
-          for _, nb in ipairs(info.neighbours) do
-            if nb.index and processed[nb.index] then union(i, nb.index) end
-          end
-        end
-      end
-    end
-  end
-
-  -- Overlaps: only rails in a zone or touching one can overlap another.
   local near_zone, shapes, buckets = {}, {}, {}
   for i = 1, n do
     if processed[i] and ctx.cluster_of[i] then
@@ -448,10 +414,19 @@ local function model_blocks(ctx, placements)
       end
     end
   end
-  local checked = {}
+  local function shares_joint(i, j)
+    for _, ei in ipairs(rail_graph.ENDS) do
+      for _, ej in ipairs(rail_graph.ENDS) do
+        local p, q = graph.ends[i][ei].location.position, graph.ends[j][ej].location.position
+        if math.abs(p.x - q.x) < 0.01 and math.abs(p.y - q.y) < 0.01 then return true end
+      end
+    end
+    return false
+  end
   local keys = {}
   for key in pairs(buckets) do keys[#keys + 1] = key end
   table.sort(keys)
+  local checked, pairs_ = {}, {}
   for _, key in ipairs(keys) do
     local cx, cy = key:match("^(-?%d+),(-?%d+)$")
     cx, cy = tonumber(cx), tonumber(cy)
@@ -463,9 +438,11 @@ local function model_blocks(ctx, placements)
               local layer_i = graph.ends[i][rail_graph.ENDS[1]].location.rail_layer
               local layer_j = graph.ends[j][rail_graph.ENDS[1]].location.rail_layer
               local pair = i < j and (i .. "," .. j) or (j .. "," .. i)
-              if i ~= j and not checked[pair] and layer_i == layer_j and find(i) ~= find(j) then
+              if i ~= j and not checked[pair] and layer_i == layer_j then
                 checked[pair] = true
-                if rails_overlap(graph, shapes, i, j) then union(i, j) end
+                if rails_overlap(graph, shapes, i, j) then
+                  pairs_[#pairs_ + 1] = { i, j, not shares_joint(i, j) }
+                end
               end
             end
           end
@@ -473,7 +450,132 @@ local function model_blocks(ctx, placements)
       end
     end
   end
-  return find
+  return pairs_
+end
+
+-- The engine's rail blocks once `placements` are built: rails join across
+-- every joint without a signal, and overlapping or crossing rails share a
+-- block. Returns find(i) -> block root, plus per root: conflict (a fork,
+-- merge or crossing is inside) and crossing (a crossing is inside).
+local function model_blocks(ctx, placements)
+  local graph, processed = ctx.graph, ctx.processed
+  local n = #graph.rails
+  local parent = {}
+  for i = 1, n do parent[i] = i end
+  local function find(i)
+    while parent[i] ~= i do parent[i] = parent[parent[i]]; i = parent[i] end
+    return i
+  end
+  local function union(i, j) parent[find(i)] = find(j) end
+
+  local signal_joints = {}
+  for _, p in ipairs(placements) do
+    signal_joints[string.format("%.2f,%.2f,%d", p.joint.position.x, p.joint.position.y, p.rail_layer)] = true
+  end
+  local branching = {}
+  for i = 1, n do
+    if processed[i] then
+      for _, rail_end in ipairs(rail_graph.ENDS) do
+        local info = graph.ends[i][rail_end]
+        local key = string.format("%.2f,%.2f,%d", info.location.position.x, info.location.position.y, info.location.rail_layer)
+        local count = 0
+        for _, nb in ipairs(info.neighbours) do
+          if nb.index and processed[nb.index] then
+            count = count + 1
+            if not signal_joints[key] then union(i, nb.index) end
+          end
+        end
+        -- Two rails continue from this end: a fork or merge lies on them.
+        if count >= 2 then
+          for _, nb in ipairs(info.neighbours) do
+            if nb.index and processed[nb.index] then branching[#branching + 1] = nb.index end
+          end
+        end
+      end
+    end
+  end
+  ctx.overlaps = ctx.overlaps or overlap_pairs(ctx)
+  for _, pair in ipairs(ctx.overlaps) do union(pair[1], pair[2]) end
+  local conflict, crossing = {}, {}
+  for _, i in ipairs(branching) do conflict[find(i)] = true end
+  for _, pair in ipairs(ctx.overlaps) do
+    local root = find(pair[1])
+    conflict[root] = true
+    if pair[3] then crossing[root] = true end
+  end
+  for i in pairs(ctx.stop_rails) do conflict[find(i)] = true end -- a station block always stays
+  return find, conflict, crossing
+end
+
+-- Inner splits: start from a candidate at every usable joint inside a zone,
+-- then prune (one pass per round, rounds until nothing changes):
+--  * a split whose sides are one engine block separates nothing;
+--  * a plain block (no fork, merge, crossing or station) needs no split at
+--    both ends: it joins the block next to it. It stays apart from a
+--    crossing just behind it (the crossing frees as soon as a train is
+--    through, as it is the most contended part), else it joins the block
+--    behind, so the split sits right before the next junction.
+local function prune_internal(ctx, list)
+  while true do
+    local find, conflict, crossing = model_blocks(ctx, list)
+    local drop, ins, outs = {}, {}, {}
+    for _, p in ipairs(list) do
+      if p.role == "internal" then
+        local behind, ahead, splits = find(p.sides[1]), nil, false
+        for k = 2, #p.sides do
+          if find(p.sides[k]) ~= behind then splits = true; ahead = find(p.sides[k]) end
+        end
+        if not splits then
+          drop[p] = true
+        else
+          p.behind, p.ahead = behind, ahead
+          ins[ahead] = ins[ahead] or {}
+          table.insert(ins[ahead], p)
+          outs[behind] = outs[behind] or {}
+          table.insert(outs[behind], p)
+        end
+      end
+    end
+    local changed = next(drop) ~= nil
+    if not changed then
+      local blocks = {}
+      for root in pairs(ins) do blocks[#blocks + 1] = root end
+      for root in pairs(outs) do if not ins[root] then blocks[#blocks + 1] = root end end
+      table.sort(blocks)
+      -- Blocks merged this round: a plain block whose neighbours already
+      -- changed waits for the next round, when its blocks are known again.
+      local touched = {}
+      for _, root in ipairs(blocks) do
+        if not conflict[root] and not touched[root] then
+          local i_list, o_list = ins[root] or {}, outs[root] or {}
+          local near_touched = false
+          for _, p in ipairs(i_list) do if touched[p.behind] then near_touched = true end end
+          for _, p in ipairs(o_list) do if touched[p.ahead] then near_touched = true end end
+          if not near_touched then
+            local remove
+            if #i_list > 0 and #o_list > 0 then
+              local keep_in = crossing[i_list[1].behind] and not crossing[o_list[1].ahead]
+              remove = keep_in and o_list or i_list
+            else
+              remove = #i_list > 0 and i_list or o_list
+            end
+            touched[root] = true
+            for _, p in ipairs(remove) do
+              drop[p] = true
+              changed = true
+              touched[p.behind], touched[p.ahead] = true, true
+            end
+          end
+        end
+      end
+    end
+    if not changed then break end
+    local kept = {}
+    for _, p in ipairs(list) do if not drop[p] then kept[#kept + 1] = p end end
+    list = kept
+  end
+  for _, p in ipairs(list) do p.sides, p.behind, p.ahead = nil, nil, nil end
+  return list
 end
 
 local function count_clusters(cluster_of, n)
@@ -590,16 +692,14 @@ function M.plan(surface, force, area, opts)
   local placements = new_placements()
 
   -- Junction entries (chain, or rail for stacker exits), exits (rail) and
-  -- chain signals between the junctions of a zone. An internal split needs
-  -- every rail past the joint in another junction: a signal there would
-  -- otherwise cut a junction in two.
+  -- candidate chain signals at every joint inside a zone (pruned below).
   for i = 1, #rails do
     if processed[i] then
       local info = graph.ends[i][toward[i]]
       if is_interior(info, processed) then
         local splits = cluster_of[i] ~= nil
         for _, nb in ipairs(info.neighbours) do
-          if cluster_of[nb.index] ~= cluster_of[i] or sub_of[nb.index] == sub_of[i] then splits = false end
+          if cluster_of[nb.index] ~= cluster_of[i] then splits = false end
         end
         local kind, role
         if splits then kind, role = "chain", "internal" end
@@ -659,23 +759,7 @@ function M.plan(surface, force, area, opts)
     end
   end
 
-  -- An internal split the engine would merge away (both sides end up in one
-  -- block because rails there overlap or cross) only adds a signal that
-  -- does nothing; drop it. Dropping one changes no block, so one pass does.
-  local block_of = model_blocks(ctx, placements.list)
-  local useful = {}
-  for _, p in ipairs(placements.list) do
-    local keep = true
-    if p.role == "internal" then
-      keep = false
-      for k = 2, #p.sides do
-        if block_of(p.sides[k]) ~= block_of(p.sides[1]) then keep = true end
-      end
-    end
-    if keep then useful[#useful + 1] = p end
-    p.sides = nil
-  end
-  placements.list = useful
+  placements.list = prune_internal(ctx, placements.list)
 
   -- Every existing signal and signal ghost in the selection goes, unless it
   -- belongs only to skipped (two-way / unknown) track. One that already
