@@ -7,6 +7,7 @@ local clusters = require("scripts.clusters")
 local M = {}
 
 local DEFAULT_TRAIN_LENGTH = 30
+local MIN_GAP_BLOCK = 12 -- tiles; shorter gaps inside a zone get no block of their own
 
 M.collect = rail_graph.collect
 
@@ -146,8 +147,12 @@ end
 -- Junctions closer than a train length form one zone: the short track
 -- between them joins both clusters, so trains chain through instead of
 -- stopping in a block they do not fit. Inside the zone each junction stays
--- its own block (sub_of): the gap rails join the junction they lead into,
--- so a chain signal where a train leaves a junction frees it for the next. Stacker lanes into a station-feeding
+-- its own block (sub_of), so a chain signal where a train leaves a junction
+-- frees it for the next. A gap with a train stop, or one long enough to be
+-- worth a block, becomes a block of its own: otherwise a train waiting at a
+-- station siding between a fork and a merge would hold the bypass beside it.
+-- Shorter gaps join the junction they lead into (a block there would put
+-- two signals a few tiles apart). Stacker lanes into a station-feeding
 -- cluster stay separate (they get rail signals at their exits), but a gap
 -- shorter than half a train is too short to be a waiting lane.
 -- Merges one such gap per call (cluster ids change, so paths must be
@@ -162,10 +167,13 @@ local function merge_short_gaps(ctx, paths, feeds_station)
         if c == to then ctx.cluster_of[i] = from end
       end
       local last = path.rails[#path.rails]
-      local next_rail = ctx.graph.ends[last][ctx.toward[last]].neighbours[1].index
+      local sub = ctx.sub_of[ctx.graph.ends[last][ctx.toward[last]].neighbours[1].index]
+      if #stop_distances(ctx, path) > 0 or path.length >= MIN_GAP_BLOCK then
+        sub = "gap" .. path.start
+      end
       for _, r in ipairs(path.rails) do
         ctx.cluster_of[r] = from
-        ctx.sub_of[r] = ctx.sub_of[next_rail]
+        ctx.sub_of[r] = sub
       end
       return true
     end

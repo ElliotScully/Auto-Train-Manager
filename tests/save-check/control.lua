@@ -163,6 +163,41 @@ local function clearance(surface, pl)
   return best
 end
 
+local CONNECTIONS = { defines.rail_connection_direction.left, defines.rail_connection_direction.straight,
+  defines.rail_connection_direction.right }
+
+-- Walks the engine's rail block around a train stop. Returns the position
+-- of a fork or merge inside it, or nil: a train waiting at the stop would
+-- then block every other path through that junction.
+local function junction_in_stop_block(stop)
+  local start = stop.connected_rail
+  if not start then return nil end
+  local seen, queue = { [start.unit_number] = true }, { start }
+  while #queue > 0 do
+    local rail = table.remove(queue)
+    for _, re in ipairs({ defines.rail_direction.front, defines.rail_direction.back }) do
+      local rail_end = rail.get_rail_end(re)
+      local next_rails = {}
+      for _, c in ipairs(CONNECTIONS) do
+        local cursor = rail_end.make_copy()
+        if cursor.move_forward(c) and cursor.rail.is_rail_in_same_rail_block_as(start) then
+          next_rails[#next_rails + 1] = cursor.rail
+        end
+      end
+      -- Every rail is walked at both ends, so a merge shows up as a fork
+      -- seen from the rail past it.
+      if #next_rails > 1 then return rail_end.location.position end
+      for _, other in ipairs(next_rails) do
+        if not seen[other.unit_number] then
+          seen[other.unit_number] = true
+          queue[#queue + 1] = other
+        end
+      end
+    end
+  end
+  return nil
+end
+
 local function signal_key(position, rail_layer)
   return string.format("%g,%g,%d", position.x, position.y, rail_layer)
 end
@@ -231,6 +266,17 @@ local function check_built(surface, force, plan, toward)
         end
       end
     end
+    local blocked_stops = 0
+    for _, stop in ipairs(plan.stops) do
+      if stop.valid then
+        local at = junction_in_stop_block(stop)
+        if at then
+          blocked_stops = blocked_stops + 1
+          out("violation junction_in_station_block", stop.backer_name, fmt(stop.position), "junction", fmt(at))
+        end
+      end
+    end
+    out("stations", #plan.stops, "with_junction_in_block", blocked_stops)
     out("built", built, "of", #plan.placements, "place_failed", failed, "turned", turned,
       "detached", detached, "wrong_way", wrong_way, "on_other_track", crowded)
   end

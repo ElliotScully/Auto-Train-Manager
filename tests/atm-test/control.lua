@@ -269,6 +269,26 @@ cases.station_stacker = function()
   check_buildable(s, p)
 end
 
+-- A station siding beside the line between a fork and a merge, both
+-- shorter than the train, so they form one zone. The siding must be its
+-- own block (signals at both ends): a train at the station must not hold
+-- the line beside it.
+cases.station_siding_in_zone = function()
+  local s = new_surface("siding")
+  local rails = line(s, 1, 0, 90)
+  signal_at(s, rails[1].get_rail_end(FRONT).out_signal_location)
+  bypass(s, rails[10].get_rail_end(FRONT), 6)
+  create(s, { name = "train-stop", position = { 11, -43 }, direction = NORTH })
+  local p = plan(s, area(-10, -185, 25, 5), 60)
+  local on_siding = count(p.placements, function(pl) return pl.position.x > 4 and pl.position.x < 12 end)
+  local on_line = count(p.placements, function(pl)
+    return pl.position.x < 4 and pl.position.y < -20 and pl.position.y > -70 end)
+  check(on_siding >= 2 and on_line >= 2, string.format(
+    "siding and line need their own blocks: %d signals on the siding, %d on the line; %s",
+    on_siding, on_line, serpent.line(p.placements)))
+  check_buildable(s, p)
+end
+
 cases.two_way_skipped = function()
   local s = new_surface("twoway")
   local rails = line(s, 1, 0, 40)
@@ -495,7 +515,7 @@ cases.instant_mode = function()
 end
 
 local CASE_ORDER = {
-  "straight_line", "fork_merge", "crossing", "t_junction_crossing_curves", "station_stacker",
+  "straight_line", "fork_merge", "crossing", "t_junction_crossing_curves", "station_stacker", "station_siding_in_zone",
   "two_way_skipped", "edge_signals_kept", "elevated_line",
   "two_way_spur", "double_track_drive_side", "train_direction",
   "bot_mode", "instant_mode",
