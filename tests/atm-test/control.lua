@@ -200,7 +200,8 @@ end
 -- Right-hand double track running north-south (x=1 southbound, x=7
 -- northbound) with a double track joining from the west: two of the four
 -- curves cross the far straight, as in a typical T junction. Every piece of
--- it must be one zone: chain in, rail out, nothing inside.
+-- it must be one zone: chain in, rail out, and chain signals between its
+-- forks, merges and crossings.
 cases.t_junction_crossing_curves = function()
   local s = new_surface("tjunction")
   local south, north = line(s, 1, 0, 80), line(s, 7, 0, 80)
@@ -225,8 +226,11 @@ cases.t_junction_crossing_curves = function()
   local exits = count(p.placements, function(pl) return pl.role == "exit" end)
   check(entries == 4 and exits == 4, string.format("expected 4 entries/4 exits, got %d/%d", entries, exits))
   for _, pl in ipairs(p.placements) do
-    check((pl.kind == "chain") == (pl.role == "entry"), pl.role .. " placement is a " .. pl.kind .. " signal")
+    check((pl.kind == "chain") == (pl.role == "entry" or pl.role == "internal"),
+      pl.role .. " placement is a " .. pl.kind .. " signal")
   end
+  local internal = count(p.placements, function(pl) return pl.role == "internal" end)
+  check(internal >= 4, "expected the zone split between its junctions, got " .. internal .. " internal signals")
   for i, a in ipairs(p.placements) do
     for j = i + 1, #p.placements do
       local b = p.placements[j]
@@ -460,8 +464,9 @@ cases.bot_mode = function()
       check(swap.apply_upgrade(), "apply_upgrade failed")
       for _, g in ipairs(ghosts) do
         check(g.valid, "ghost vanished")
+        local position, name = g.position, g.ghost_name
         local _, built = g.revive()
-        check(built, "ghost could not be revived")
+        check(built, "ghost could not be revived: " .. name .. " at " .. serpent.line(position))
       end
     end },
     { delay = 70, fn = function()

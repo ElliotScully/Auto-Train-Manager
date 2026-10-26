@@ -4,7 +4,7 @@ Input comes from tests/plan_dump.sh.
 Usage: python3 -I tests/plot_dump.py <dump.json> <out.png> <cx> <cy> [half_size=40]
        python3 -I tests/plot_dump.py <dump.json> <out.png> overview
 Rails are grey (elevated: brown), rail signals green, chain signals blue
-(filled = new, ring = existing signal that stays; letter = role Entry/eXit/Stacker exit/Mainline/Loop),
+(filled = new, ring = existing signal that stays; letter = role Entry/eXit/Internal/Stacker exit/Mainline/Loop),
 short_exit warnings orange crosses. Each signal has a tick toward its travel direction.
 """
 import json
@@ -92,7 +92,7 @@ def main():
         if scale > 5 and p.get("r") not in (None, "", "kept"):
             c.set_font_size(rad * 1.1)
             c.move_to(p["x"] + rad * 1.2, p["y"] - rad * 0.6)
-            c.show_text({"entry": "E", "exit": "X", "stacker_exit": "S", "mainline": "M", "loop": "L"}[p["r"]])
+            c.show_text({"entry": "E", "exit": "X", "stacker_exit": "S", "mainline": "M", "loop": "L", "internal": "I"}[p["r"]])
         dx, dy = vec(p["d"])
         c.set_line_width(rad / 2)
         c.move_to(p["x"], p["y"])

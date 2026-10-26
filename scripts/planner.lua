@@ -145,7 +145,9 @@ end
 
 -- Junctions closer than a train length form one zone: the short track
 -- between them joins both clusters, so trains chain through instead of
--- stopping in a block they do not fit. Stacker lanes into a station-feeding
+-- stopping in a block they do not fit. Inside the zone each junction stays
+-- its own block (sub_of): the gap rails join the junction they lead into,
+-- so a chain signal where a train leaves a junction frees it for the next. Stacker lanes into a station-feeding
 -- cluster stay separate (they get rail signals at their exits), but a gap
 -- shorter than half a train is too short to be a waiting lane.
 -- Merges one such gap per call (cluster ids change, so paths must be
@@ -159,11 +161,126 @@ local function merge_short_gaps(ctx, paths, feeds_station)
       for i, c in pairs(ctx.cluster_of) do
         if c == to then ctx.cluster_of[i] = from end
       end
-      for _, r in ipairs(path.rails) do ctx.cluster_of[r] = from end
+      local last = path.rails[#path.rails]
+      local next_rail = ctx.graph.ends[last][ctx.toward[last]].neighbours[1].index
+      for _, r in ipairs(path.rails) do
+        ctx.cluster_of[r] = from
+        ctx.sub_of[r] = ctx.sub_of[next_rail]
+      end
       return true
     end
   end
   return false
+end
+
+-- A rail passing within this distance of a joint at an angle covers it.
+-- Track running parallel (a neighbouring line) never covers a joint.
+local COVER_DISTANCE = 2
+local PARALLEL_SINE = 0.09 -- about 5 degrees
+
+local function segment_distance(p, a, b)
+  local dx, dy = b.x - a.x, b.y - a.y
+  local len2 = dx * dx + dy * dy
+  local t = len2 > 0 and math.max(0, math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2)) or 0
+  local x, y = a.x + t * dx - p.x, a.y + t * dy - p.y
+  return math.sqrt(x * x + y * y)
+end
+
+local function at_angle(a, b, direction)
+  local angle = direction * math.pi / 8
+  local ux, uy = math.sin(angle), -math.cos(angle)
+  local dx, dy = b.x - a.x, b.y - a.y
+  local len = math.sqrt(dx * dx + dy * dy)
+  return len > 0 and math.abs(dx * uy - dy * ux) / len > PARALLEL_SINE
+end
+
+-- True when a rail on the same layer passes over the joint without joining
+-- it, as where a curve leaves a straight or another track crosses right at
+-- the joint: the engine lets a signal be built there, but it never attaches
+-- to the rails.
+local function joint_covered(surface, joint)
+  local p = joint.position
+  for _, rail in ipairs(surface.find_entities_filtered { position = p, radius = 4, type = rail_graph.RAIL_TYPES }) do
+    local a = rail.get_rail_end(defines.rail_direction.front).location
+    local b = rail.get_rail_end(defines.rail_direction.back).location
+    local function joins(e)
+      return segment_distance(p, e.position, e.position) < 0.01 and (e.direction - joint.direction) % 8 == 0
+    end
+    local ends_here = joins(a) or joins(b)
+    if a.rail_layer == joint.rail_layer and b.rail_layer == joint.rail_layer and not ends_here then
+      local shape = clusters.rail_shape(a, b)
+      for k = 1, #shape - 1 do
+        if segment_distance(p, shape[k], shape[k + 1]) < COVER_DISTANCE
+          and at_angle(shape[k], shape[k + 1], joint.direction) then
+          return true
+        end
+      end
+    end
+  end
+  return false
+end
+
+-- Whether a signal can guard trains leaving through a rail end: its joint
+-- must not lie under another rail, and nothing else may take the spot (a
+-- signal already there proves it; can_place_entity has no rail layer, so
+-- elevated spots skip that check).
+local function new_spot_check(surface, force, signals)
+  local cache = {}
+  return function(info)
+    local loc = info.out_loc
+    local key = rail_graph.location_key(loc)
+    if cache[key] == nil then
+      cache[key] = not joint_covered(surface, info.location) and (loc.rail_layer ~= 0 or #signals.at(loc) > 0
+        or surface.can_place_entity {
+          name = "rail-signal", position = loc.position, direction = loc.direction,
+          force = force, build_check_type = defines.build_check_type.script_ghost,
+        })
+    end
+    return cache[key]
+  end
+end
+
+-- A junction whose entry or exit joint cannot hold a signal takes in the
+-- rail beyond it, so the signal moves to the next usable joint. Junctions
+-- that grow into each other share a zone but stay separate blocks: sub_of
+-- keeps the junction, cluster_of becomes the zone.
+local function grow_clusters(ctx, spot_ok)
+  local graph, cluster_of = ctx.graph, ctx.cluster_of
+  local grown = true
+  while grown do
+    grown = false
+    for i = 1, #graph.rails do
+      local info = graph.ends[i][ctx.toward[i]]
+      if ctx.processed[i] and is_interior(info, ctx.processed) and not spot_ok(info) then
+        for _, nb in ipairs(info.neighbours) do
+          local j = nb.index
+          if cluster_of[i] and not cluster_of[j] then
+            cluster_of[j] = cluster_of[i]
+            grown = true
+          elseif cluster_of[j] and not cluster_of[i] then
+            cluster_of[i] = cluster_of[j]
+            grown = true
+          end
+        end
+      end
+    end
+  end
+  local sub_of = {}
+  for i, c in pairs(cluster_of) do sub_of[i] = c end
+  for i = 1, #graph.rails do
+    local c = cluster_of[i]
+    if c then
+      for _, nb in ipairs(graph.ends[i][ctx.toward[i]].neighbours) do
+        local other = nb.index and cluster_of[nb.index]
+        if other and other ~= c then
+          for k, ck in pairs(cluster_of) do
+            if ck == other then cluster_of[k] = c end
+          end
+        end
+      end
+    end
+  end
+  return sub_of
 end
 
 local function count_clusters(cluster_of, n)
@@ -179,6 +296,7 @@ local function new_placements(protected)
   local list, keys = {}, {}
   local placements = { list = list }
   -- role: "entry" | "exit" | "stacker_exit" (junction transitions),
+  -- "internal" (between junctions of one zone),
   -- "mainline" | "loop" (block splits on plain track)
   function placements.add(kind, loc, role)
     local key = rail_graph.location_key(loc)
@@ -195,7 +313,7 @@ local function new_placements(protected)
   return placements
 end
 
-local function place_mainline(ctx, path, placements)
+local function place_mainline(ctx, path, placements, spot_ok)
   local L = ctx.train_length
   local stops = stop_distances(ctx, path)
   local function near_stop(d)
@@ -209,14 +327,16 @@ local function place_mainline(ctx, path, placements)
   if path.end_kind == "loop" then
     -- Close the loop at its starting point so the loop has a fixed origin.
     local r = path.rails[#path.rails]
-    placements.add("rail", ctx.graph.ends[r][ctx.toward[r]].out_loc, "loop")
+    local info = ctx.graph.ends[r][ctx.toward[r]]
+    if spot_ok(info) then placements.add("rail", info.out_loc, "loop") end
   end
   local last = 0
   for k = 1, last_index do
     local d = path.dists[k]
-    if d - last >= L and (not needs_room or path.length - d >= L) and not near_stop(d) then
-      local r = path.rails[k]
-      placements.add("rail", ctx.graph.ends[r][ctx.toward[r]].out_loc, "mainline")
+    local r = path.rails[k]
+    local info = ctx.graph.ends[r][ctx.toward[r]]
+    if d - last >= L and (not needs_room or path.length - d >= L) and not near_stop(d) and spot_ok(info) then
+      placements.add("rail", info.out_loc, "mainline")
       last = d
     end
   end
@@ -243,6 +363,8 @@ function M.plan(surface, force, area, opts)
   local processed = {}
   for i = 1, #rails do processed[i] = status[i] == "one_way" end
   local cluster_of = clusters.find(graph, processed)
+  local spot_ok = new_spot_check(surface, force, signals)
+  local sub_of = grow_clusters({ graph = graph, toward = toward, processed = processed, cluster_of = cluster_of }, spot_ok)
 
   local stop_rails, plan_stops = {}, {}
   for _, stop in ipairs(stops) do
@@ -270,7 +392,7 @@ function M.plan(surface, force, area, opts)
 
   local ctx = {
     graph = graph, toward = toward, processed = processed, cluster_of = cluster_of,
-    stop_rails = stop_rails, train_length = train_length,
+    sub_of = sub_of, stop_rails = stop_rails, train_length = train_length,
   }
   local paths, feeds_station
   while true do
@@ -283,11 +405,19 @@ function M.plan(surface, force, area, opts)
 
   local placements = new_placements(protected)
 
-  -- Junction entries (chain, or rail for stacker exits) and exits (rail).
+  -- Junction entries (chain, or rail for stacker exits), exits (rail) and
+  -- chain signals between the junctions of a zone. An internal split needs
+  -- every rail past the joint in another junction: a signal there would
+  -- otherwise cut a junction in two.
   for i = 1, #rails do
     if processed[i] then
       local info = graph.ends[i][toward[i]]
       if is_interior(info, processed) then
+        local splits = cluster_of[i] ~= nil
+        for _, nb in ipairs(info.neighbours) do
+          if cluster_of[nb.index] ~= cluster_of[i] or sub_of[nb.index] == sub_of[i] then splits = false end
+        end
+        if splits and spot_ok(info) then placements.add("chain", info.out_loc, "internal") end
         for _, nb in ipairs(info.neighbours) do
           local cj = cluster_of[nb.index]
           if not cluster_of[i] and cj then
@@ -305,7 +435,7 @@ function M.plan(surface, force, area, opts)
   end
 
   for _, path in ipairs(paths) do
-    place_mainline(ctx, path, placements)
+    place_mainline(ctx, path, placements, spot_ok)
     if path.start_kind == "exit" and path.end_kind == "entry" and path.length < train_length then
       warnings[#warnings + 1] = {
         kind = feeds_station[path.end_cluster] and "short_stacker_lane" or "short_exit",

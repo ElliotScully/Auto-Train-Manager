@@ -31,7 +31,7 @@ json.dump({"mods": mods}, open(sys.argv[2], "w"), indent=1)
 PY
 
 "$FACTORIO" -c "$TMP/config.ini" --mod-directory "$TMP/mods" --benchmark "$TMP/save.zip" \
-  --benchmark-ticks 2 --disable-audio > "$TMP/bench.log" 2>&1 || true
+  --benchmark-ticks 3 --disable-audio > "$TMP/bench.log" 2>&1 || true
 
 grep -E 'ATM-CHECK' "$TMP/bench.log" | sed 's/^ATM-CHECK //' || true
 if ! grep -q 'ATM-CHECK DONE' "$TMP/bench.log"; then

@@ -35,7 +35,7 @@ end
 -- Polyline along the rail. End location directions point out of the rail,
 -- so a curve is the quadratic Bezier whose control point is where the two
 -- end tangents meet (within a few hundredths of a tile of the real arc).
-local function rail_shape(a, b)
+function M.rail_shape(a, b)
   local ux, uy = unit(a.direction)
   local vx, vy = unit(b.direction)
   local det = ux * vy - uy * vx
@@ -106,7 +106,7 @@ local function each_crossing(graph, processed, fn)
   for i = 1, #graph.rails do
     local a, b = graph.ends[i][FRONT].location, graph.ends[i][BACK].location
     if processed[i] and a.rail_layer == b.rail_layer then
-      local shape = rail_shape(a, b)
+      local shape = M.rail_shape(a, b)
       local x0, y0, x1, y1 = math.huge, math.huge, -math.huge, -math.huge
       for _, p in ipairs(shape) do
         x0, y0 = math.min(x0, p.x), math.min(y0, p.y)

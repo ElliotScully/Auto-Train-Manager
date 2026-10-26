@@ -3,6 +3,8 @@
 local planner = require("__auto-train-manager__.scripts.planner")
 local rail_graph = require("__auto-train-manager__.scripts.rail_graph")
 local train_length = require("__auto-train-manager__.scripts.train_length")
+local direction = require("__auto-train-manager__.scripts.direction")
+local executor = require("__auto-train-manager__.scripts.executor")
 
 local SAMPLES = 6
 
@@ -44,7 +46,7 @@ end
 
 -- Two straight rails: the tiniest gap between two junction pieces.
 local CLUMP_DISTANCE = 4
-local EXPECTED_KIND = { entry = "chain", exit = "rail", stacker_exit = "rail", mainline = "rail", loop = "rail" }
+local EXPECTED_KIND = { entry = "chain", internal = "chain", exit = "rail", stacker_exit = "rail", mainline = "rail", loop = "rail" }
 -- Signals sharing a joint on purpose: the inputs of a merge, the branches of a fork.
 local SAME_JOINT_ROLES = { entry = "merge", stacker_exit = "merge", exit = "fork" }
 
@@ -64,9 +66,13 @@ local function is_clump(a, b)
   if joint and joint == SAME_JOINT_ROLES[b.role] then return false end
   local tx, ty = travel_vector(a.direction)
   local ahead = dx * tx + dy * ty -- > 0 when b is downstream of a
-  local INTO = { entry = true, stacker_exit = true }
-  if (INTO[a.role] and b.role == "exit" and ahead > 0)
-    or (a.role == "exit" and INTO[b.role] and ahead < 0) then
+  -- Side by side on neighbouring tracks, not one after the other.
+  if math.abs(dx * ty - dy * tx) > 1.5 then return false end
+  -- Signals in travel order through one zone: entry, internal splits, exit.
+  local INTO = { entry = true, stacker_exit = true, internal = true }
+  local OUT = { exit = true, internal = true }
+  if (INTO[a.role] and OUT[b.role] and ahead > 0)
+    or (OUT[a.role] and INTO[b.role] and ahead < 0) then
     return false
   end
   return true
@@ -107,6 +113,100 @@ local function check_invariants(surface, force, plan)
   return violations
 end
 
+local function unit(dir)
+  local angle = dir * math.pi / 8
+  return math.sin(angle), -math.cos(angle)
+end
+
+local function dist2(a, b) return (a.x - b.x) ^ 2 + (a.y - b.y) ^ 2 end
+
+-- Travel end per rail unit number, as the planner infers it.
+local function travel_ends(surface, force, area, length)
+  local rails, stops = planner.collect(surface, force, area)
+  local graph = rail_graph.build(rails)
+  local signals = rail_graph.index_signals(surface, force, area)
+  local toward = direction.resolve(graph, signals, stops, {
+    surface = surface, force = force, drive_side = settings.global["atm-drive-side"].value })
+  local by_unit = {}
+  for i, rail in ipairs(rails) do by_unit[rail.unit_number] = toward[i] end
+  return by_unit
+end
+
+-- Builds the plan for real (instant mode on this copy) and, on the next
+-- tick once rail blocks have updated, checks every new signal: it was
+-- placed, kept its direction, attached to a rail (the engine builds signals
+-- on joints under another rail but never attaches them), and guards trains
+-- travelling the way the planner says the rail runs.
+local pending_checks = {}
+
+local function signal_key(position, rail_layer)
+  return string.format("%g,%g,%d", position.x, position.y, rail_layer)
+end
+
+local function check_built(surface, force, plan, toward)
+  -- Signals sit beside the rails, so look a little past the rail bounding box.
+  local a = plan.area
+  local scan = { left_top = { x = a.left_top.x - 2, y = a.left_top.y - 2 },
+    right_bottom = { x = a.right_bottom.x + 2, y = a.right_bottom.y + 2 } }
+  local before = {}
+  for _, e in ipairs(surface.find_entities_filtered{ area = scan, type = rail_graph.SIGNAL_TYPES, force = force }) do
+    before[e.unit_number] = true
+  end
+  executor.execute(nil, plan, { instant = true })
+
+  pending_checks[#pending_checks + 1] = function()
+    local failed = 0
+    for _, w in ipairs(plan.warnings) do
+      if w.kind == "place_failed" then
+        failed = failed + 1
+        out("violation place_failed", fmt(w.position))
+      end
+    end
+    local planned = {}
+    for _, pl in ipairs(plan.placements) do planned[signal_key(pl.position, pl.rail_layer)] = pl end
+    local built, turned, detached, wrong_way = 0, 0, 0, 0
+    for _, e in ipairs(surface.find_entities_filtered{ area = scan, type = rail_graph.SIGNAL_TYPES, force = force }) do
+      local pl = planned[signal_key(e.position, e.rail_layer)]
+      if pl and not before[e.unit_number] then
+        local label = pl.kind .. "/" .. tostring(pl.role)
+        built = built + 1
+        if e.direction ~= pl.direction then
+          turned = turned + 1
+          out("violation turned", label, fmt(e.position), pl.direction, "->", e.direction)
+        end
+        local rails = e.get_connected_rails()
+        if #rails == 0 then
+          detached = detached + 1
+          out("violation detached", label, fmt(e.position), "dir", e.direction)
+        end
+        -- Signals face oncoming trains: travel runs against the facing.
+        local sx, sy = unit(e.direction)
+        sx, sy = -sx, -sy
+        local agrees = false
+        for _, rail in ipairs(rails) do
+          local t = toward[rail.unit_number]
+          if t then
+            local near_end, best = nil, math.huge
+            for _, re in ipairs({ defines.rail_direction.front, defines.rail_direction.back }) do
+              local d = dist2(rail.get_rail_end(re).location.position, e.position)
+              if d < best then near_end, best = re, d end
+            end
+            local tx, ty = unit(rail.get_rail_end(near_end).location.direction)
+            if near_end ~= t then tx, ty = -tx, -ty end
+            if tx * sx + ty * sy > 0 then agrees = true end
+          end
+        end
+        if #rails > 0 and not agrees then
+          wrong_way = wrong_way + 1
+          out("violation wrong_way", label, fmt(e.position), "dir", e.direction)
+        end
+      end
+    end
+    out("built", built, "of", #plan.placements, "place_failed", failed, "turned", turned,
+      "detached", detached, "wrong_way", wrong_way)
+  end
+end
+
 local function check_surface(surface, force)
   local all = surface.find_entities_filtered{ type = rail_graph.RAIL_TYPES, force = force }
   if #all == 0 then return end
@@ -114,6 +214,7 @@ local function check_surface(surface, force)
   local rails, stops = planner.collect(surface, force, area)
   local length = train_length.detect(surface, force, rails, stops)
   local plan = planner.plan(surface, force, area, { train_length = length })
+  local toward = travel_ends(surface, force, area, length)
 
   local skipped, kinds = { two_way = 0, unknown_direction = 0 }, {}
   for _, w in ipairs(plan.warnings) do
@@ -139,10 +240,21 @@ local function check_surface(surface, force)
   end
   out("invariant_violations", check_invariants(surface, force, plan))
   spot_check(surface, force, plan.placements)
+  local internal = 0
+  for _, pl in ipairs(plan.placements) do if pl.role == "internal" then internal = internal + 1 end end
+  out("internal_splits", internal)
+  check_built(surface, force, plan, toward)
 end
 
 script.on_event(defines.events.on_tick, function()
-  if storage.atm_check_done then return end
+  if storage.atm_check_done then
+    if #pending_checks > 0 then
+      for _, check in ipairs(pending_checks) do check() end
+      pending_checks = {}
+      out("DONE")
+    end
+    return
+  end
   storage.atm_check_done = true
   local surfaces = {}
   for _, surface in pairs(game.surfaces) do surfaces[#surfaces + 1] = surface end
@@ -150,5 +262,5 @@ script.on_event(defines.events.on_tick, function()
   for _, surface in ipairs(surfaces) do
     for _, force in pairs(game.forces) do check_surface(surface, force) end
   end
-  out("DONE")
+  if #pending_checks == 0 then out("DONE") end
 end)
