@@ -1,0 +1,102 @@
+-- Runs the trains of a loaded save and reports trains stuck at signals.
+-- At the first tick every rail network is planned and built instantly
+-- (unless the empty marker mod atm-deadlock-keep is enabled: then the save's
+-- own signals stay, as a baseline), then every train is watched.
+-- Output lines are prefixed "ATM-DL" for tests/deadlock.sh.
+local planner = require("__auto-train-manager__.scripts.planner")
+local executor = require("__auto-train-manager__.scripts.executor")
+local rail_graph = require("__auto-train-manager__.scripts.rail_graph")
+
+local CHECK = 300          -- ticks between checks
+local STUCK = 3600         -- waiting at a signal this long counts as stuck
+local REBUILD = script.active_mods["atm-deadlock-keep"] == nil
+
+local function out(...)
+  local parts = { ... }
+  for i = 1, #parts do parts[i] = tostring(parts[i]) end
+  print("ATM-DL " .. table.concat(parts, " "))
+end
+
+local function fmt(p) return string.format("(%.1f,%.1f)", p.x, p.y) end
+
+-- States of a train that wants to move but cannot (names that exist in
+-- this game version only).
+local WAITING = {}
+for _, name in ipairs({ "wait_signal", "destination_full", "no_path", "path_lost" }) do
+  if defines.train_state[name] then WAITING[defines.train_state[name]] = name end
+end
+
+local function rebuild()
+  local surface, force = game.surfaces.nauvis, game.forces.player
+  local x0, y0, x1, y1 = math.huge, math.huge, -math.huge, -math.huge
+  for _, e in ipairs(surface.find_entities_filtered { type = rail_graph.RAIL_TYPES, force = force }) do
+    x0, y0 = math.min(x0, e.position.x), math.min(y0, e.position.y)
+    x1, y1 = math.max(x1, e.position.x), math.max(y1, e.position.y)
+  end
+  local plan = planner.plan(surface, force, { { x0 - 1, y0 - 1 }, { x1 + 1, y1 + 1 } })
+  executor.execute(nil, plan, { instant = true })
+  out("rebuilt", #plan.placements, "placements", #plan.removals, "removals")
+end
+
+-- Throughput: trains arriving at a station.
+script.on_event(defines.events.on_train_changed_state, function(event)
+  if storage.started and event.train.state == defines.train_state.wait_station then
+    storage.arrivals = (storage.arrivals or 0) + 1
+  end
+end)
+
+script.on_event(defines.events.on_tick, function(event)
+  if not storage.started then
+    storage.started = true
+    storage.waiting = {}
+    storage.reported = {}
+    -- Trains already waiting at a signal when the save was made may be in an
+    -- old lockup that no signal change can undo: remove them, so both runs
+    -- start clean.
+    local removed = 0
+    for _, train in ipairs(game.train_manager.get_trains { surface = game.surfaces.nauvis }) do
+      if not train.manual_mode and WAITING[train.state] and train.speed == 0 then
+        local front = train.front_stock or train.carriages[1]
+        out("removed waiting train", train.id, WAITING[train.state], "front", fmt(front.position))
+        for _, carriage in ipairs(train.carriages) do carriage.destroy() end
+        removed = removed + 1
+      end
+    end
+    if REBUILD then rebuild() else out("kept original signals") end
+    return
+  end
+  if event.tick % CHECK ~= 0 then return end
+  local now = {}
+  local waiting_count = 0
+  for _, train in ipairs(game.train_manager.get_trains { surface = game.surfaces.nauvis }) do
+    if not train.manual_mode and WAITING[train.state] then
+      local since = storage.waiting[train.id] or event.tick
+      now[train.id] = since
+      waiting_count = waiting_count + 1
+      if event.tick - since >= STUCK and not storage.reported[train.id] then
+        storage.reported[train.id] = true
+        local front = train.front_stock or train.carriages[1]
+        local signal = train.signal
+        out("stuck train", train.id, WAITING[train.state], "front", fmt(front.position),
+          "length", #train.carriages, "since_tick", since, "signal",
+          signal and (signal.name .. fmt(signal.position)) or "-")
+        local schedule = train.get_schedule()
+        local records = {}
+        for k = 1, schedule.get_record_count() do
+          local r = schedule.get_record({ schedule_index = k })
+          records[#records + 1] = (k == schedule.current and "*" or "") .. tostring(r and r.station)
+        end
+        local locos = {}
+        for _, l in ipairs(train.locomotives.front_movers) do locos[#locos + 1] = "F" .. fmt(l.position) .. "o" .. l.orientation end
+        for _, l in ipairs(train.locomotives.back_movers) do locos[#locos + 1] = "B" .. fmt(l.position) .. "o" .. l.orientation end
+        out("  schedule", table.concat(records, " | "), "locos", table.concat(locos, " "), "station", train.station and train.station.backer_name or "-")
+      end
+    end
+  end
+  storage.waiting = now
+  if event.tick % 18000 == 0 then
+    local stuck = 0
+    for _, since in pairs(now) do if event.tick - since >= STUCK then stuck = stuck + 1 end end
+    out("tick", event.tick, "waiting", waiting_count, "stuck", stuck, "station_arrivals", storage.arrivals or 0)
+  end
+end)

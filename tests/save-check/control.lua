@@ -216,6 +216,59 @@ local function splits_nothing(surface, e, joint)
   return #rails > 1
 end
 
+-- Every consecutive pair of stations in every train schedule on the
+-- surface: "from" stop entities, "to" station name. Sorted for stable output.
+local function schedule_legs(surface)
+  local stops_by_name = {}
+  for _, stop in ipairs(game.train_manager.get_train_stops { surface = surface }) do
+    stops_by_name[stop.backer_name] = stops_by_name[stop.backer_name] or {}
+    table.insert(stops_by_name[stop.backer_name], stop)
+  end
+  local legs, seen = {}, {}
+  for _, train in ipairs(game.train_manager.get_trains { surface = surface }) do
+    local schedule = train.get_schedule()
+    local n = schedule.get_record_count()
+    local names = {}
+    for k = 1, n do
+      local r = schedule.get_record({ schedule_index = k })
+      if r and r.station then names[#names + 1] = r.station end
+    end
+    for k = 1, #names do
+      local from, to = names[k], names[k % #names + 1]
+      local key = from .. "->" .. to
+      if from ~= to and not seen[key] and stops_by_name[from] and stops_by_name[to] then
+        seen[key] = true
+        legs[#legs + 1] = { key = key, from = stops_by_name[from], to = stops_by_name[to] }
+      end
+    end
+  end
+  table.sort(legs, function(a, b) return a.key < b.key end)
+  return legs
+end
+
+-- For each leg: can a train leaving any "from" stop (the way the stop
+-- faces) reach any "to" stop? Returns key -> bool.
+local function leg_reachability(legs)
+  local result = {}
+  for _, leg in ipairs(legs) do
+    local starts = {}
+    for _, stop in ipairs(leg.from) do
+      if stop.valid and stop.connected_rail then
+        starts[#starts + 1] = { rail = stop.connected_rail, direction = stop.connected_rail_direction, is_front = true }
+      end
+    end
+    local goals = {}
+    for _, stop in ipairs(leg.to) do if stop.valid and stop.connected_rail then goals[#goals + 1] = stop end end
+    if #starts > 0 and #goals > 0 then
+      local r = game.train_manager.request_train_path { type = "path", starts = starts, goals = goals,
+        steps_limit = 1000000, return_path = true }
+      result[leg.key] = r.found_path
+      result[leg.key .. "#path"] = r.path
+    end
+  end
+  return result
+end
+
 local function signal_key(position, rail_layer)
   return string.format("%g,%g,%d", position.x, position.y, rail_layer)
 end
@@ -229,6 +282,8 @@ local function check_built(surface, force, plan, toward)
   for _, e in ipairs(surface.find_entities_filtered{ area = scan, type = rail_graph.SIGNAL_TYPES, force = force }) do
     before[e.unit_number] = true
   end
+  local legs = schedule_legs(surface)
+  local reach_before = leg_reachability(legs)
   executor.execute(nil, plan, { instant = true })
 
   pending_checks[#pending_checks + 1] = function()
@@ -301,6 +356,36 @@ local function check_built(surface, force, plan, toward)
       end
     end
     out("stations", #plan.stops, "with_junction_in_block", blocked_stops)
+    local reach_after = leg_reachability(legs)
+    local lost, reachable = 0, 0
+    for _, leg in ipairs(legs) do
+      if reach_before[leg.key] then
+        reachable = reachable + 1
+        if not reach_after[leg.key] then
+          lost = lost + 1
+          out("violation route_lost", leg.key)
+          local path = reach_before[leg.key .. "#path"] or {}
+          local shown = 0
+          for k = 1, #path - 1 do
+            local r, nxt = path[k], path[k + 1]
+            -- Travel leaves r through the end it shares with the next rail.
+            local leave
+            for _, re in ipairs({ defines.rail_direction.front, defines.rail_direction.back }) do
+              local p = r.get_rail_end(re).location.position
+              for _, re2 in ipairs({ defines.rail_direction.front, defines.rail_direction.back }) do
+                if dist2(p, nxt.get_rail_end(re2).location.position) < 1e-4 then leave = re end
+              end
+            end
+            local t = toward[r.unit_number]
+            if leave and t ~= leave and shown < 6 then
+              shown = shown + 1
+              out("   against plan", r.name, fmt(r.position), "planned toward", tostring(t), "path leaves", leave)
+            end
+          end
+        end
+      end
+    end
+    out("routes", #legs, "reachable_before", reachable, "lost", lost)
     out("built", built, "of", #plan.placements, "place_failed", failed, "turned", turned,
       "detached", detached, "wrong_way", wrong_way, "on_other_track", crowded,
       "splits_nothing", useless)

@@ -20,6 +20,7 @@ local SAVE_SCENES = {
   { name = "save-station-siding", cx = -527, cy = 1038, half = 42 },
   { name = "save-stacker", cx = -462, cy = -285, half = 42 },
   { name = "save-big-junction", cx = -100, cy = 125, half = 40 },
+  { name = "save-copper-smelter", cx = -190, cy = -255, half = 45 },
 }
 
 local force

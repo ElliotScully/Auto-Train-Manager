@@ -869,7 +869,14 @@ STAGES[#STAGES + 1] = { name = "placements", run = function(job)
   for i = 1, #rails do
     if processed[i] then
       local info = graph.ends[i][toward[i]]
-      if #info.neighbours > 0 and not is_interior(info, processed) then
+      -- Only toward track outside the selection: skipped two-way track runs
+      -- both ways through this joint, and a lone one-way signal there would
+      -- shut out one direction (trains never pass a signal from behind).
+      local leaves_selection = #info.neighbours > 0
+      for _, nb in ipairs(info.neighbours) do
+        if nb.index and not processed[nb.index] then leaves_selection = false end
+      end
+      if leaves_selection and not is_interior(info, processed) then
         local loc = spot(info)
         if loc then add_placement(placements, "chain", loc, "boundary", info.location) end
       end
