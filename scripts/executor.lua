@@ -1,6 +1,7 @@
 -- Applies a plan from scripts/planner.lua, either through construction bots
 -- (ghosts + deconstruction/upgrade orders, one undo item) or instantly
--- (editor/cheat mode, or opts.instant for scripted use without a player).
+-- (the plan window's instant-build checkbox, editor or cheat mode, or
+-- opts.instant for scripted use without a player).
 -- Bot jobs are tracked in storage.atm_jobs and polled every 60 ticks.
 
 local M = {}

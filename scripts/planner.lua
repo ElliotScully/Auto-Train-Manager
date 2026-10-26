@@ -485,7 +485,7 @@ local function count_clusters(cluster_of, n)
   return count
 end
 
-local function new_placements(protected)
+local function new_placements()
   local list, keys = {}, {}
   local placements = { list = list }
   -- role: "entry" | "exit" | "stacker_exit" (junction transitions),
@@ -495,7 +495,7 @@ local function new_placements(protected)
   -- sides: rail index and the rail indexes past the joint (internal splits).
   function placements.add(kind, loc, role, joint, sides)
     local key = rail_graph.location_key(loc)
-    if keys[key] or protected[key] then return end
+    if keys[key] then return end
     keys[key] = true
     list[#list + 1] = {
       kind = kind,
@@ -574,21 +574,6 @@ function M.plan(surface, force, area, opts)
     end
   end
 
-  -- Signal locations at edges (any end touching a non-processed rail) are protected.
-  local protected = {}
-  for i = 1, #rails do
-    if processed[i] then
-      for _, rail_end in ipairs(rail_graph.ENDS) do
-        local info = graph.ends[i][rail_end]
-        if not is_interior(info, processed) then
-          for _, loc in ipairs(rail_graph.signal_locations(info)) do
-            protected[rail_graph.location_key(loc)] = true
-          end
-        end
-      end
-    end
-  end
-
   local ctx = {
     graph = graph, toward = toward, processed = processed, cluster_of = cluster_of,
     sub_of = sub_of, stop_rails = stop_rails, train_length = train_length,
@@ -602,7 +587,7 @@ function M.plan(surface, force, area, opts)
   end
   local cluster_count = count_clusters(cluster_of, #rails)
 
-  local placements = new_placements(protected)
+  local placements = new_placements()
 
   -- Junction entries (chain, or rail for stacker exits), exits (rail) and
   -- chain signals between the junctions of a zone. An internal split needs
@@ -637,6 +622,32 @@ function M.plan(surface, force, area, opts)
     end
   end
 
+  -- Selection edges: every existing signal is removed, so each place where
+  -- track leaves or enters the processed rails gets a new signal to keep
+  -- the blocks inside apart from the track beyond. Leaving: a chain signal
+  -- (the track beyond is unknown; a chain never lets a train stop in it).
+  -- Entering from outside the selection: on the rail beyond, a chain into a
+  -- junction, else a rail signal.
+  for i = 1, #rails do
+    if processed[i] then
+      local info = graph.ends[i][toward[i]]
+      if #info.neighbours > 0 and not is_interior(info, processed) then
+        local loc = spot_for(info)
+        if loc then placements.add("chain", loc, "boundary", info.location) end
+      end
+      local back = graph.ends[i][rail_graph.other_end(toward[i])]
+      for _, nb in ipairs(back.neighbours) do
+        if not nb.index then -- skipped track inside the selection keeps its own signals
+          local re = nb.rail.get_rail_end(nb.rail_end)
+          local outside = { location = re.location, out_loc = re.out_signal_location,
+            alt_out_loc = re.alternative_out_signal_location }
+          local loc = spot_for(outside)
+          if loc then placements.add(cluster_of[i] and "chain" or "rail", loc, "boundary", re.location) end
+        end
+      end
+    end
+  end
+
   for _, path in ipairs(paths) do
     place_mainline(ctx, path, placements, spot_for)
     if path.start_kind == "exit" and path.end_kind == "entry" and path.length < train_length then
@@ -666,35 +677,65 @@ function M.plan(surface, force, area, opts)
   end
   placements.list = useful
 
-  -- Existing signals on interior transitions are removed unless reused as-is.
-  local candidates, seen = {}, {}
+  -- Every existing signal and signal ghost in the selection goes, unless it
+  -- belongs only to skipped (two-way / unknown) track. One that already
+  -- matches a placement exactly is left standing instead of being rebuilt.
+  local processed_unit = {}
   for i = 1, #rails do
-    if processed[i] then
-      for _, rail_end in ipairs(rail_graph.ENDS) do
-        local info = graph.ends[i][rail_end]
-        if is_interior(info, processed) then
-          for _, loc in ipairs(rail_graph.signal_locations(info)) do
-            for _, s in ipairs(signals.at(loc)) do
-              local unit = s.entity.unit_number
-              if not seen[unit] and not protected[rail_graph.location_key(loc)] then
-                seen[unit] = true
-                candidates[#candidates + 1] = { signal = s, key = s.kind .. "|" .. rail_graph.location_key(loc) }
-              end
-            end
-          end
-        end
+    if processed[i] then processed_unit[rails[i].unit_number] = true end
+  end
+  local function on_processed_track(entity, attached)
+    if #attached > 0 then
+      for _, r in ipairs(attached) do
+        if processed_unit[r.unit_number] then return true end
       end
+      return false
+    end
+    -- Ghosts and signals attached to nothing: judge by the rails nearby.
+    local near = surface.find_entities_filtered { position = entity.position, radius = 3,
+      type = rail_graph.RAIL_TYPES, force = force }
+    if #near == 0 then return true end
+    for _, r in ipairs(near) do
+      if processed_unit[r.unit_number] then return true end
+    end
+    return false
+  end
+  local candidates = {}
+  for _, e in ipairs(surface.find_entities_filtered { area = area, type = rail_graph.SIGNAL_TYPES, force = force }) do
+    if on_processed_track(e, e.get_connected_rails()) then
+      local kind = e.type == "rail-chain-signal" and "chain" or "rail"
+      candidates[#candidates + 1] = { signal = { entity = e }, key = kind .. "|" .. rail_graph.location_key(
+        { position = e.position, direction = e.direction, rail_layer = e.rail_layer }) }
     end
   end
+  for _, e in ipairs(surface.find_entities_filtered { area = area, type = "entity-ghost",
+      ghost_type = rail_graph.SIGNAL_TYPES, force = force }) do
+    if on_processed_track(e, {}) then candidates[#candidates + 1] = { signal = { entity = e }, key = "ghost" } end
+  end
+  table.sort(candidates, function(a, b)
+    local p, q = a.signal.entity.position, b.signal.entity.position
+    if p.x ~= q.x then return p.x < q.x end
+    return p.y < q.y
+  end)
 
   local candidate_by_key = {}
   for n, c in ipairs(candidates) do
     if not candidate_by_key[c.key] then candidate_by_key[c.key] = n end
   end
+  local is_candidate = {}
+  for _, c in ipairs(candidates) do is_candidate[c.signal.entity.unit_number] = true end
   local kept_candidate, final_placements, kept_placements = {}, {}, {}
   for _, p in ipairs(placements.list) do
     local n = candidate_by_key[p.kind .. "|" .. rail_graph.location_key(p)]
-    if n and not kept_candidate[n] then
+    -- A signal that stays (outside the selection, or on skipped track) on
+    -- the spot: leave it alone and place nothing there.
+    local staying
+    for _, sg in ipairs(signals.at(p)) do
+      if not is_candidate[sg.entity.unit_number] then staying = sg end
+    end
+    if staying then
+      if staying.kind == p.kind then kept_placements[#kept_placements + 1] = p end
+    elseif n and not kept_candidate[n] then
       kept_candidate[n] = true
       kept_placements[#kept_placements + 1] = p
     else

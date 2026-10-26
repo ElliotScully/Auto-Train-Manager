@@ -47,7 +47,7 @@ end
 
 -- Two straight rails: the tiniest gap between two junction pieces.
 local CLUMP_DISTANCE = 4
-local EXPECTED_KIND = { entry = "chain", internal = "chain", exit = "rail", stacker_exit = "rail", mainline = "rail", loop = "rail" }
+local EXPECTED_KIND = { entry = "chain", internal = "chain", boundary = true, exit = "rail", stacker_exit = "rail", mainline = "rail", loop = "rail" }
 -- Signals sharing a joint on purpose: the inputs of a merge, the branches of a fork.
 local SAME_JOINT_ROLES = { entry = "merge", stacker_exit = "merge", exit = "fork" }
 
@@ -86,7 +86,7 @@ local function check_invariants(surface, force, plan)
   local signals = {}
   for _, pl in ipairs(plan.placements) do
     signals[#signals + 1] = { kind = pl.kind, role = pl.role, position = pl.position, direction = pl.direction }
-    if EXPECTED_KIND[pl.role] ~= pl.kind then
+    if EXPECTED_KIND[pl.role] ~= pl.kind and EXPECTED_KIND[pl.role] ~= true then
       violations = violations + 1
       out("violation kind", pl.kind, "for role", tostring(pl.role), "at", fmt(pl.position))
     end
@@ -223,8 +223,8 @@ end
 local function check_built(surface, force, plan, toward)
   -- Signals sit beside the rails, so look a little past the rail bounding box.
   local a = plan.area
-  local scan = { left_top = { x = a.left_top.x - 2, y = a.left_top.y - 2 },
-    right_bottom = { x = a.right_bottom.x + 2, y = a.right_bottom.y + 2 } }
+  local scan = { left_top = { x = a.left_top.x - 4, y = a.left_top.y - 4 },
+    right_bottom = { x = a.right_bottom.x + 4, y = a.right_bottom.y + 4 } }
   local before = {}
   for _, e in ipairs(surface.find_entities_filtered{ area = scan, type = rail_graph.SIGNAL_TYPES, force = force }) do
     before[e.unit_number] = true
@@ -268,10 +268,11 @@ local function check_built(surface, force, plan, toward)
         -- Signals face oncoming trains: travel runs against the facing.
         local sx, sy = unit(e.direction)
         sx, sy = -sx, -sy
-        local agrees = false
+        local agrees, known = false, false
         for _, rail in ipairs(rails) do
           local t = toward[rail.unit_number]
           if t then
+            known = true
             local near_end, best = nil, math.huge
             for _, re in ipairs({ defines.rail_direction.front, defines.rail_direction.back }) do
               local d = dist2(rail.get_rail_end(re).location.position, e.position)
@@ -282,7 +283,8 @@ local function check_built(surface, force, plan, toward)
             if tx * sx + ty * sy > 0 then agrees = true end
           end
         end
-        if #rails > 0 and not agrees then
+        -- Edge signals stand on rails outside the selection: direction unknown.
+        if known and not agrees then
           wrong_way = wrong_way + 1
           out("violation wrong_way", label, fmt(e.position), "dir", e.direction)
         end

@@ -11,6 +11,7 @@ local TOOL = "atm-signal-planner"
 local function init_storage()
   storage.atm_previews = storage.atm_previews or {}
   storage.atm_renders = storage.atm_renders or {}
+  storage.atm_instant = storage.atm_instant or {}
   executor.init()
 end
 
@@ -79,7 +80,8 @@ local function confirm(player)
       return
     end
   end
-  executor.execute(player, plan)
+  local instant = player.admin and (storage.atm_instant or {})[player.index] or false
+  executor.execute(player, plan, { instant = instant })
 end
 
 script.on_event(defines.events.on_gui_click, function(event)
@@ -106,7 +108,17 @@ script.on_event("atm-give-planner", function(event)
   if player then give_planner(player) end
 end)
 
+script.on_event(defines.events.on_gui_checked_state_changed, function(event)
+  local element = event.element
+  if not (element and element.valid and element.name == "atm-instant") then return end
+  local player = game.get_player(event.player_index)
+  if not player then return end
+  storage.atm_instant = storage.atm_instant or {}
+  storage.atm_instant[player.index] = player.admin and element.state or nil
+end)
+
 script.on_event(defines.events.on_player_removed, function(event)
+  if storage.atm_instant then storage.atm_instant[event.player_index] = nil end
   storage.atm_previews[event.player_index] = nil
 end)
 

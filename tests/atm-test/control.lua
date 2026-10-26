@@ -301,24 +301,27 @@ cases.two_way_skipped = function()
   check(has_warning(p, "two_way"), "two_way warning missing")
 end
 
-cases.edge_signals_kept = function()
+-- Every signal inside the selection is removed, edges included; new
+-- signals close the selection off where track enters and leaves it. A
+-- signal just outside the selection is left alone.
+cases.edge_signals_replaced = function()
   local s = new_surface("edge")
   local rails = line(s, 1, 0, 100)
-  -- Selection covers rails 26..75; joints at y=-50 and y=-150 are edges.
-  local low = signal_at(s, rails[25].get_rail_end(FRONT).out_signal_location)
-  local high = signal_at(s, rails[75].get_rail_end(FRONT).out_signal_location)
+  -- Selection covers rails 26..75 (northbound); joints at y=-50 and y=-150 are edges.
+  local outside = signal_at(s, rails[25].get_rail_end(FRONT).out_signal_location) -- y=-49.5
+  local edge = signal_at(s, rails[75].get_rail_end(FRONT).out_signal_location)    -- y=-149.5
   local mid = signal_at(s, rails[45].get_rail_end(FRONT).out_signal_location)
   local p = plan(s, area(-5, -150, 5, -50))
-  for _, r in ipairs(p.removals) do
-    check(r ~= low and r ~= high, "edge signal scheduled for removal")
-  end
   check(count(p.removals, function(r) return r == mid end) == 1, "interior signal should be removed")
+  check(count(p.removals, function(r) return r == edge end) == 1, "edge signal inside the selection should be removed")
+  check(count(p.removals, function(r) return r == outside end) == 0, "signal outside the selection removed")
+  local leaving = count(p.placements, function(pl) return pl.role == "boundary" and pl.position.y < -148 end)
+  check(leaving == 1, "expected a new signal where the track leaves the selection, got " .. leaving)
   for _, pl in ipairs(p.placements) do
-    check(pl.position.y < -50.5 and pl.position.y > -149.5, "placement at the selection edge: y=" .. pl.position.y)
+    check(pl.position.y < -50, "placement on the signal outside the selection: y=" .. pl.position.y)
   end
-  check(#p.placements >= 2, "expected mainline signals between the edges")
   check_buildable(s, p)
-  check(low.valid and high.valid, "edge signals destroyed")
+  check(outside.valid, "signal outside the selection destroyed")
 end
 
 cases.elevated_line = function()
@@ -516,7 +519,7 @@ end
 
 local CASE_ORDER = {
   "straight_line", "fork_merge", "crossing", "t_junction_crossing_curves", "station_stacker", "station_siding_in_zone",
-  "two_way_skipped", "edge_signals_kept", "elevated_line",
+  "two_way_skipped", "edge_signals_replaced", "elevated_line",
   "two_way_spur", "double_track_drive_side", "train_direction",
   "bot_mode", "instant_mode",
 }

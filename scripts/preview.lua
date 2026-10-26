@@ -125,6 +125,13 @@ local function open_gui(player, plan, length_info, truncated)
       { "atm.source-" .. length_info.source },
     } })
   end
+  -- Instant build: a cheat, so only admins may use it (in single player you are one).
+  frame.add({
+    type = "checkbox", name = "atm-instant", caption = { "atm.instant" },
+    tooltip = { player.admin and "atm.instant-tooltip" or "atm.instant-admin-only" },
+    state = player.admin and storage.atm_instant and storage.atm_instant[player.index] or false,
+    enabled = player.admin,
+  })
   local buttons = frame.add({ type = "flow", direction = "horizontal" })
   buttons.add({ type = "button", name = "atm-confirm", caption = { "atm.confirm" }, style = "confirm_button" })
   buttons.add({ type = "button", name = "atm-cancel", caption = { "atm.cancel" }, style = "back_button" })
