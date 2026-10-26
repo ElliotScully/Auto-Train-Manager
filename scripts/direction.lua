@@ -106,10 +106,10 @@ local function direct_evidence(graph, seg_of, forward, signals, stops, trains)
   for i = 1, #graph.rails do
     for _, rail_end in ipairs(rail_graph.ENDS) do
       local info = graph.ends[i][rail_end]
-      if #signals.at(info.out_loc) > 0 then add(i, rail_end) end
-      if #signals.at(info.in_loc) > 0 then add(i, other_end(rail_end)) end
-      if info.alt_out_loc and #signals.at(info.alt_out_loc) > 0 then add(i, rail_end) end
-      if info.alt_in_loc and #signals.at(info.alt_in_loc) > 0 then add(i, other_end(rail_end)) end
+      if #rail_graph.signals_at(signals, info.out_loc) > 0 then add(i, rail_end) end
+      if #rail_graph.signals_at(signals, info.in_loc) > 0 then add(i, other_end(rail_end)) end
+      if info.alt_out_loc and #rail_graph.signals_at(signals, info.alt_out_loc) > 0 then add(i, rail_end) end
+      if info.alt_in_loc and #rail_graph.signals_at(signals, info.alt_in_loc) > 0 then add(i, other_end(rail_end)) end
     end
   end
   for _, stop in ipairs(stops) do

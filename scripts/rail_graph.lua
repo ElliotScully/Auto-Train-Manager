@@ -48,35 +48,60 @@ local function inside(area, pos)
     and pos.y >= area.left_top.y and pos.y <= area.right_bottom.y
 end
 
-local function by_position(a, b)
-  local pa, pb = a.position, b.position
-  if pa.x ~= pb.x then return pa.x < pb.x end
-  if pa.y ~= pb.y then return pa.y < pb.y end
-  if a.name ~= b.name then return a.name < b.name end
-  return a.direction < b.direction
+-- Rails of `force` whose centre lies inside `area` and has x0 <= x < x1
+-- (a vertical strip, so collecting can be spread over ticks).
+function M.collect_strip(surface, force, area, x0, x1)
+  local strip = {
+    left_top = { x = math.max(area.left_top.x, x0 - 4), y = area.left_top.y },
+    right_bottom = { x = math.min(area.right_bottom.x, x1 + 4), y = area.right_bottom.y },
+  }
+  local rails = {}
+  for _, rail in ipairs(surface.find_entities_filtered{ area = strip, type = M.RAIL_TYPES, force = force }) do
+    local p = rail.position
+    if p.x >= x0 and p.x < x1 and inside(area, p) and not rail.name:find("^dummy%-") then
+      rails[#rails + 1] = rail
+    end
+  end
+  return rails
+end
+
+-- Sorts entities by position (then name, direction), reading each entity
+-- once: comparator calls into the engine are slow.
+local function sort_entities(entities)
+  local keyed = {}
+  for i, e in ipairs(entities) do
+    local p = e.position
+    keyed[i] = { x = p.x, y = p.y, name = e.name, direction = e.direction, entity = e }
+  end
+  table.sort(keyed, function(a, b)
+    if a.x ~= b.x then return a.x < b.x end
+    if a.y ~= b.y then return a.y < b.y end
+    if a.name ~= b.name then return a.name < b.name end
+    return a.direction < b.direction
+  end)
+  for i, k in ipairs(keyed) do entities[i] = k.entity end
+end
+
+-- Sorts collected rails and finds the train stops connected to them.
+function M.finish_collect(surface, force, area, rails)
+  sort_entities(rails)
+  local unit_set = {}
+  for _, rail in ipairs(rails) do unit_set[rail.unit_number] = true end
+  local stops = {}
+  for _, stop in ipairs(surface.find_entities_filtered{ area = area, type = "train-stop", force = force }) do
+    local rail = stop.connected_rail
+    if rail and unit_set[rail.unit_number] then stops[#stops + 1] = stop end
+  end
+  sort_entities(stops)
+  return rails, stops
 end
 
 -- Rails (sorted by position) of `force` whose centre lies inside `area`,
 -- and the train stops connected to one of them.
 function M.collect(surface, force, area)
   area = M.normalize_area(area)
-  local rails = {}
-  local unit_set = {}
-  for _, rail in ipairs(surface.find_entities_filtered{ area = area, type = M.RAIL_TYPES, force = force }) do
-    if inside(area, rail.position) and not rail.name:find("^dummy%-") then
-      rails[#rails + 1] = rail
-      unit_set[rail.unit_number] = true
-    end
-  end
-  table.sort(rails, by_position)
-
-  local stops = {}
-  for _, stop in ipairs(surface.find_entities_filtered{ area = area, type = "train-stop", force = force }) do
-    local rail = stop.connected_rail
-    if rail and unit_set[rail.unit_number] then stops[#stops + 1] = stop end
-  end
-  table.sort(stops, by_position)
-  return rails, stops
+  local rails = M.collect_strip(surface, force, area, area.left_top.x, area.right_bottom.x + 1)
+  return M.finish_collect(surface, force, area, rails)
 end
 
 local function end_info(rail, rail_end, index_of)
@@ -105,14 +130,23 @@ end
 
 -- graph.ends[i][end] = { location, out_loc, in_loc, alt_out_loc, alt_in_loc,
 --                        neighbours = { {rail, index|nil, rail_end}, ... } }
-function M.build(rails)
+-- Built in two parts so a plan can spread the work over ticks:
+-- M.new_graph, then M.build_ends(graph, i) for every rail.
+function M.new_graph(rails)
   local index_of = {}
   for i, rail in ipairs(rails) do index_of[rail.unit_number] = i end
-  local ends = {}
-  for i, rail in ipairs(rails) do
-    ends[i] = { [FRONT] = end_info(rail, FRONT, index_of), [BACK] = end_info(rail, BACK, index_of) }
-  end
-  return { rails = rails, index_of = index_of, ends = ends }
+  return { rails = rails, index_of = index_of, ends = {} }
+end
+
+function M.build_ends(graph, i)
+  local rail = graph.rails[i]
+  graph.ends[i] = { [FRONT] = end_info(rail, FRONT, graph.index_of), [BACK] = end_info(rail, BACK, graph.index_of) }
+end
+
+function M.build(rails)
+  local graph = M.new_graph(rails)
+  for i = 1, #rails do M.build_ends(graph, i) end
+  return graph
 end
 
 -- All signal locations of an end, in fixed order.
@@ -131,41 +165,40 @@ function M.location_key(loc)
   return xyd_key(loc.position, loc.direction) .. "," .. loc.rail_layer
 end
 
--- Index of existing signals and signal ghosts around `area`.
--- Returns an object with :at(location) -> array of { entity, kind, ghost }.
+-- Index of existing signals and signal ghosts around `area`: plain data
+-- (it is kept in storage while a plan is computed over several ticks).
+-- Look up with M.signals_at(index, location).
 function M.index_signals(surface, force, area)
   area = M.normalize_area(area)
   local search = {
     left_top = { x = area.left_top.x - 4, y = area.left_top.y - 4 },
     right_bottom = { x = area.right_bottom.x + 4, y = area.right_bottom.y + 4 },
   }
-  local found = {}
-  for _, e in ipairs(surface.find_entities_filtered{ area = search, type = M.SIGNAL_TYPES, force = force }) do
-    found[#found + 1] = { entity = e, type = e.type, ghost = false, layer = e.rail_layer }
-  end
-  for _, e in ipairs(surface.find_entities_filtered{ area = search, type = "entity-ghost", ghost_type = M.SIGNAL_TYPES, force = force }) do
-    found[#found + 1] = { entity = e, type = e.ghost_type, ghost = true }
-  end
-
   local by_key = {}
-  for _, s in ipairs(found) do
+  local function add(s)
     s.kind = (s.type == "rail-chain-signal") and "chain" or "rail"
     local key = xyd_key(s.entity.position, s.entity.direction)
     local list = by_key[key]
     if not list then list = {}; by_key[key] = list end
     list[#list + 1] = s
   end
-
-  local index = {}
-  function index.at(loc)
-    local result = {}
-    for _, s in ipairs(by_key[xyd_key(loc.position, loc.direction)] or {}) do
-      -- Ghosts have no readable layer; accept them on either layer.
-      if s.ghost or s.layer == loc.rail_layer then result[#result + 1] = s end
-    end
-    return result
+  for _, e in ipairs(surface.find_entities_filtered{ area = search, type = M.SIGNAL_TYPES, force = force }) do
+    add({ entity = e, type = e.type, ghost = false, layer = e.rail_layer })
   end
-  return index
+  for _, e in ipairs(surface.find_entities_filtered{ area = search, type = "entity-ghost", ghost_type = M.SIGNAL_TYPES, force = force }) do
+    add({ entity = e, type = e.ghost_type, ghost = true })
+  end
+  return { by_key = by_key }
+end
+
+-- Signals of the index at a location: array of { entity, kind, ghost }.
+function M.signals_at(index, loc)
+  local result = {}
+  for _, s in ipairs(index.by_key[xyd_key(loc.position, loc.direction)] or {}) do
+    -- Ghosts have no readable layer; accept them on either layer.
+    if (s.ghost or s.layer == loc.rail_layer) and s.entity.valid then result[#result + 1] = s end
+  end
+  return result
 end
 
 return M

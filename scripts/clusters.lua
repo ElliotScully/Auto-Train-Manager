@@ -100,10 +100,30 @@ end
 
 -- Calls fn(i, j) for every pair of processed rails on the same layer that
 -- cross without sharing a joint. Pairs are visited in sorted order.
-local function each_crossing(graph, processed, fn)
+-- Junction detection, resumable so it can be spread over ticks:
+-- M.start_find(graph, processed) -> state; M.find_step(graph, state, count)
+-- until it returns true; then M.finish_find(graph, state) -> cluster_of, n.
+-- State is plain data.
+function M.start_find(graph, processed)
   local FRONT, BACK = defines.rail_direction.front, defines.rail_direction.back
+  local n = #graph.rails
+  local is_cluster = {}
+  for i = 1, n do
+    if processed[i] then
+      for _, rail_end in ipairs(rail_graph.ENDS) do
+        local nbs = graph.ends[i][rail_end].neighbours
+        if #nbs >= 2 then
+          is_cluster[i] = true
+          for _, nb in ipairs(nbs) do
+            if nb.index and processed[nb.index] then is_cluster[nb.index] = true end
+          end
+        end
+      end
+    end
+  end
+
   local buckets, shapes, boxes = {}, {}, {}
-  for i = 1, #graph.rails do
+  for i = 1, n do
     local a, b = graph.ends[i][FRONT].location, graph.ends[i][BACK].location
     if processed[i] and a.rail_layer == b.rail_layer then
       local shape = M.rail_shape(a, b)
@@ -127,20 +147,28 @@ local function each_crossing(graph, processed, fn)
       end
     end
   end
+  return { is_cluster = is_cluster, buckets = buckets, shapes = shapes, boxes = boxes,
+    seen = {}, crossings = {}, next = 1 }
+end
 
-  local seen = {}
-  for i = 1, #graph.rails do
+-- Finds crossings (rails on one layer that cross without sharing a joint)
+-- for up to `count` rails; returns true when all rails are done.
+function M.find_step(graph, state, count)
+  local n = #graph.rails
+  local buckets, shapes, boxes, seen = state.buckets, state.shapes, state.boxes, state.seen
+  local last = math.min(n, state.next + count - 1)
+  for i = state.next, last do
     local box = boxes[i]
     if box then
       for bx = box[1], box[3] do
         for by = box[2], box[4] do
           for _, j in ipairs(buckets[bx .. "," .. by]) do
-            local pair = i * (#graph.rails + 1) + j
+            local pair = i * (n + 1) + j
             if j > i and not seen[pair] then
               seen[pair] = true
               if box[5] == boxes[j][5] and not share_joint(graph, i, j)
                 and shapes_meet(shapes[i], shapes[j]) then
-                fn(i, j)
+                state.crossings[#state.crossings + 1] = { i, j }
               end
             end
           end
@@ -148,35 +176,20 @@ local function each_crossing(graph, processed, fn)
       end
     end
   end
+  state.next = last + 1
+  return state.next > n
 end
 
 -- Returns cluster_of[i] (cluster id or nil) and the number of clusters.
--- Only rails with processed[i] == true take part.
-function M.find(graph, processed)
+function M.finish_find(graph, state)
   local n = #graph.rails
-  local is_cluster = {}
+  local is_cluster = state.is_cluster
   local uf = new_union_find(n)
-
-  for i = 1, n do
-    if processed[i] then
-      for _, rail_end in ipairs(rail_graph.ENDS) do
-        local nbs = graph.ends[i][rail_end].neighbours
-        if #nbs >= 2 then
-          is_cluster[i] = true
-          for _, nb in ipairs(nbs) do
-            if nb.index and processed[nb.index] then is_cluster[nb.index] = true end
-          end
-        end
-      end
-    end
+  for _, pair in ipairs(state.crossings) do
+    is_cluster[pair[1]] = true
+    is_cluster[pair[2]] = true
+    uf.union(pair[1], pair[2])
   end
-
-  each_crossing(graph, processed, function(i, j)
-    is_cluster[i] = true
-    is_cluster[j] = true
-    uf.union(i, j)
-  end)
-
   for i = 1, n do
     if is_cluster[i] then
       for _, rail_end in ipairs(rail_graph.ENDS) do
@@ -199,6 +212,14 @@ function M.find(graph, processed)
     end
   end
   return cluster_of, count
+end
+
+-- Returns cluster_of[i] (cluster id or nil) and the number of clusters.
+-- Only rails with processed[i] == true take part.
+function M.find(graph, processed)
+  local state = M.start_find(graph, processed)
+  while not M.find_step(graph, state, #graph.rails) do end
+  return M.finish_find(graph, state)
 end
 
 return M

@@ -3,7 +3,6 @@ require("scripts.remote")
 local planner = require("scripts.planner")
 local executor = require("scripts.executor")
 local preview = require("scripts.preview")
-local train_length = require("scripts.train_length")
 local util = require("scripts.util")
 
 local TOOL = "atm-signal-planner"
@@ -12,44 +11,93 @@ local function init_storage()
   storage.atm_previews = storage.atm_previews or {}
   storage.atm_renders = storage.atm_renders or {}
   storage.atm_instant = storage.atm_instant or {}
+  -- Running plans, one per player: { job, execute = bool }. Each tick runs
+  -- one slice of every job; the job is plain data, so it survives saves and
+  -- is the same on every multiplayer client.
+  storage.atm_plan_jobs = storage.atm_plan_jobs or {}
   executor.init()
 end
 
 script.on_init(init_storage)
 script.on_configuration_changed(init_storage)
 
--- Collects rails, measures train length and plans. Returns plan, length_info or nil when no rails.
-local function make_plan(surface, force, area)
-  local rails, stops = planner.collect(surface, force, area)
-  if #rails == 0 then return nil end
-  local length, info = train_length.detect(surface, force, rails, stops)
-  local plan = planner.plan(surface, force, area, { train_length = length })
-  return plan, info
+local function cancel_job(player_index)
+  storage.atm_plan_jobs = storage.atm_plan_jobs or {}
+  storage.atm_plan_jobs[player_index] = nil
+  local player = game.get_player(player_index)
+  if player then preview.clear_progress(player) end
 end
 
-local function plan_for_player(player, surface, area)
-  local plan, info = make_plan(surface, player.force, area)
+-- Starts planning `area`. execute = true builds the plan as soon as it is
+-- ready (a re-plan at confirm time) instead of showing the preview.
+local function start_plan(player, surface, area, execute)
+  cancel_job(player.index)
+  preview.clear(player)
+  storage.atm_previews[player.index] = nil
+  storage.atm_plan_jobs[player.index] = { job = planner.start(surface, player.force, area), execute = execute }
+  preview.show_progress(player, planner.progress(storage.atm_plan_jobs[player.index].job))
+end
+
+local function execute_plan(player, plan)
+  local instant = player.admin and (storage.atm_instant or {})[player.index] or false
+  executor.execute(player, plan, { instant = instant })
+end
+
+local function finish_job(player, entry)
+  preview.clear_progress(player)
+  local plan = planner.result(entry.job)
   if not plan then
     util.flying_text(player, { "atm.no-rails" })
-    preview.clear(player)
-    storage.atm_previews[player.index] = nil
     return
   end
-  storage.atm_previews[player.index] = { plan = plan, length_info = info }
-  preview.show(player, plan, info)
+  if entry.execute then
+    execute_plan(player, plan)
+  else
+    storage.atm_previews[player.index] = { plan = plan, length_info = plan.length_info }
+    preview.show(player, plan, plan.length_info)
+  end
+end
+
+local function run_jobs()
+  local jobs = storage.atm_plan_jobs
+  if not jobs or next(jobs) == nil then return end
+  local indexes = {}
+  for index in pairs(jobs) do indexes[#indexes + 1] = index end
+  table.sort(indexes)
+  for _, index in ipairs(indexes) do
+    local entry = jobs[index]
+    local player = game.get_player(index)
+    if not (player and player.valid) then
+      jobs[index] = nil
+    else
+      -- Rails or signals removed while planning make a step fail: drop the
+      -- job and ask for a new selection rather than stopping the game.
+      local ok, done = pcall(planner.step, entry.job)
+      if not ok then
+        cancel_job(index)
+        player.print({ "atm.plan-failed" })
+      elseif done then
+        jobs[index] = nil
+        finish_job(player, entry)
+      else
+        preview.update_progress(player, planner.progress(entry.job))
+      end
+    end
+  end
 end
 
 script.on_event(defines.events.on_player_selected_area, function(event)
   if event.item ~= TOOL then return end
   local player = game.get_player(event.player_index)
   if not player then return end
-  plan_for_player(player, event.surface, event.area)
+  start_plan(player, event.surface, event.area, false)
 end)
 
 script.on_event(defines.events.on_player_alt_selected_area, function(event)
   if event.item ~= TOOL then return end
   local player = game.get_player(event.player_index)
   if not player then return end
+  cancel_job(player.index)
   preview.clear(player)
   storage.atm_previews[player.index] = nil
 end)
@@ -73,15 +121,10 @@ local function confirm(player)
   local plan = entry.plan
   if plan_is_stale(plan) then
     local surface = game.get_surface(plan.surface_index)
-    if not surface then return end
-    plan = make_plan(surface, player.force, plan.area)
-    if not plan then
-      util.flying_text(player, { "atm.no-rails" })
-      return
-    end
+    if surface then start_plan(player, surface, plan.area, true) end
+    return
   end
-  local instant = player.admin and (storage.atm_instant or {})[player.index] or false
-  executor.execute(player, plan, { instant = instant })
+  execute_plan(player, plan)
 end
 
 script.on_event(defines.events.on_gui_click, function(event)
@@ -94,6 +137,8 @@ script.on_event(defines.events.on_gui_click, function(event)
   elseif element.name == "atm-cancel" then
     preview.clear(player)
     storage.atm_previews[player.index] = nil
+  elseif element.name == "atm-cancel-plan" then
+    cancel_job(player.index)
   end
 end)
 
@@ -119,9 +164,24 @@ end)
 
 script.on_event(defines.events.on_player_removed, function(event)
   if storage.atm_instant then storage.atm_instant[event.player_index] = nil end
+  if storage.atm_plan_jobs then storage.atm_plan_jobs[event.player_index] = nil end
   storage.atm_previews[event.player_index] = nil
 end)
 
+-- The same actions as the selection tool and the Confirm button, for
+-- scripts (and in-game tests): events like these cannot be raised by script.
+remote.add_interface("auto-train-manager-ui", {
+  select_area = function(player_index, area)
+    local player = game.get_player(player_index)
+    if player then start_plan(player, player.surface, area, false) end
+  end,
+  confirm = function(player_index)
+    local player = game.get_player(player_index)
+    if player then confirm(player) end
+  end,
+})
+
 script.on_event(defines.events.on_tick, function(event)
+  run_jobs()
   executor.on_tick(event)
 end)

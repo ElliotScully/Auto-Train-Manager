@@ -138,6 +138,31 @@ local function open_gui(player, plan, length_info, truncated)
   frame.location = { x = 20, y = 200 }
 end
 
+local PROGRESS = "atm-progress-frame"
+
+-- Small window while a plan is computed over several ticks.
+function M.show_progress(player, fraction, stage)
+  M.clear_progress(player)
+  local frame = player.gui.screen.add({ type = "frame", name = PROGRESS, direction = "vertical", caption = { "atm.planning-title" } })
+  frame.add({ type = "label", name = "stage", caption = { "atm.stage-" .. stage } })
+  frame.add({ type = "progressbar", name = "bar", value = fraction }).style.horizontally_stretchable = true
+  frame.add({ type = "button", name = "atm-cancel-plan", caption = { "atm.cancel" }, style = "back_button" })
+  frame.style.minimal_width = 260
+  frame.location = { x = 20, y = 200 }
+end
+
+function M.update_progress(player, fraction, stage)
+  local frame = player.gui.screen[PROGRESS]
+  if not frame then return M.show_progress(player, fraction, stage) end
+  frame.bar.value = fraction
+  frame.stage.caption = { "atm.stage-" .. stage }
+end
+
+function M.clear_progress(player)
+  local frame = player.gui.screen[PROGRESS]
+  if frame then frame.destroy() end
+end
+
 function M.clear(player)
   local list = storage.atm_renders and storage.atm_renders[player.index]
   if list then
