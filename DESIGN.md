@@ -187,4 +187,5 @@ Images of the current scenes: `docs/verification/scenes/`.
 
 ## Release
 `tools/package.sh` builds `dist/auto-train-manager_<version>.zip` (one `auto-train-manager/` folder: info.json, changelog.txt, thumbnail.png, LICENSE, README.md, Lua, locale, graphics; no tests or docs). `tools/make_icons.py` redraws `graphics/icons/` (tool icon 64 px, white shortcut glyphs at 56 and 24 px) and `thumbnail.png` (144 px) with pycairo. README.md is the mod portal description. Bump `version` in info.json and add a changelog.txt entry (Factorio's format: a 99-dash line, `Version:`, `Date:`, indented sections) for every release.
+`tools/promo_shots.sh <save.zip> <out-dir>` (game window, same isolation as tests/screenshot.sh) takes portal screenshots of the junctions listed in `tools/promo/control.lua`: the save's own signals, the planner's preview with its window, and the result after an instant build, with rail block colours shown and achievement/tip pop-ups off.
 

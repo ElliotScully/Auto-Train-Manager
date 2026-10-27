@@ -2,7 +2,7 @@
   "name": "auto-train-manager",
   "version": "0.4.0",
   "title": "Auto Train Manager",
-  "author": "DarkEden-Coding",
+  "author": "ScytheEden",
   "factorio_version": "2.1",
   "dependencies": ["base >= 2.1", "? elevated-rails"],
   "description": "Drag over your rails and get a complete signal layout: chain signals into junctions, rail signals out, blocks sized to your trains, two-way track handled. Preview, confirm, built by bots or instantly. Undo and multiplayer supported."

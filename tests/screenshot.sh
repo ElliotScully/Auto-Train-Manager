@@ -45,7 +45,7 @@ PY
 # A throwaway HOME hides the Steam client, so the Steam library gives up
 # instead of crashing on a pipe into the Flatpak sandbox.
 mkdir -p "$TMP/home"
-(cd "$BIN" && HOME="$TMP/home" ./factorio -c "$TMP/config.ini" --mod-directory "$TMP/mods" --load-game "$TMP/save.zip" \
+(cd "$BIN" && HOME="$TMP/home" exec ./factorio -c "$TMP/config.ini" --mod-directory "$TMP/mods" --load-game "$TMP/save.zip" \
   --disable-audio > "$TMP/game.log" 2>&1) &
 PID=$!
 for _ in $(seq 1 240); do
