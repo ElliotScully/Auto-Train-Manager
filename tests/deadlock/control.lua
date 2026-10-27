@@ -42,6 +42,30 @@ local function rebuild()
   out("rebuilt", #plan.placements, "placements", #plan.removals, "removals")
 end
 
+-- Comparison run: Rail Signal Planner (tests/deadlock.sh with RSP_MOD set
+-- and tuning {"rsp":{"train_length":41,"distance":20}}) over the whole
+-- network, its ghosts built and its removals and upgrades applied at once.
+function rsp_rebuild(opts)
+  local surface, force = game.surfaces.nauvis, game.forces.player
+  local player = game.players[1]
+  if player.surface ~= surface then player.teleport({ 0, 0 }, surface) end
+  local rails = remote.call("rsp-test", "run", player.index, opts.train_length, opts.distance, opts.square)
+  local removed, replaced, built = 0, 0, 0
+  for _, e in ipairs(surface.find_entities_filtered { type = rail_graph.SIGNAL_TYPES, force = force, to_be_deconstructed = true }) do
+    e.destroy(); removed = removed + 1
+  end
+  for _, e in ipairs(surface.find_entities_filtered { type = rail_graph.SIGNAL_TYPES, force = force, to_be_upgraded = true }) do
+    local target = e.get_upgrade_target()
+    local spec = { name = target.name, position = e.position, direction = e.direction, rail_layer = e.rail_layer, force = force }
+    e.destroy()
+    if surface.create_entity(spec) then replaced = replaced + 1 end
+  end
+  for _, g in ipairs(surface.find_entities_filtered { type = "entity-ghost", ghost_type = rail_graph.SIGNAL_TYPES, force = force }) do
+    if g.revive() then built = built + 1 end
+  end
+  out("rsp rails", rails, "removed", removed, "upgraded", replaced, "built", built)
+end
+
 -- Throughput: trains arriving at a station.
 script.on_event(defines.events.on_train_changed_state, function(event)
   if storage.started and event.train.state == defines.train_state.wait_station then
@@ -66,7 +90,7 @@ script.on_event(defines.events.on_tick, function(event)
         removed = removed + 1
       end
     end
-    if REBUILD then rebuild() else out("kept original signals") end
+    if TUNING and TUNING.rsp then rsp_rebuild(TUNING.rsp) elseif REBUILD then rebuild() else out("kept original signals") end
     return
   end
   -- Stopped time: every SAMPLE ticks, each train waiting at a signal adds

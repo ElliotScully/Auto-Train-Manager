@@ -26,6 +26,8 @@ done
 [ -f "$USER_MODS/mod-settings.dat" ] && cp "$USER_MODS/mod-settings.dat" "$TMP/mods/"
 ln -s "$ROOT" "$TMP/mods/auto-train-manager"
 ln -s "$ROOT/tests/deadlock" "$TMP/mods/atm-deadlock"
+# Comparison runs: RSP_MOD=<path to a RailSignalPlanner folder with the test hook>.
+[ -n "${RSP_MOD:-}" ] && ln -s "$RSP_MOD" "$TMP/mods/RailSignalPlanner"
 EXTRA=""
 if [ -n "$MODE" ] && [ "$MODE" != "keep" ]; then
   # A marker mod carrying the tuning JSON as a startup setting default.
@@ -40,10 +42,10 @@ if [ "$MODE" = "keep" ]; then
   printf '{"name":"atm-deadlock-keep","version":"0.0.1","title":"keep","author":"t","factorio_version":"2.1"}' > "$TMP/mods/atm-deadlock-keep/info.json"
   EXTRA="atm-deadlock-keep"
 fi
-python3 -I - "$USER_MODS/mod-list.json" "$TMP/mods/mod-list.json" "$EXTRA" <<'PY'
+python3 -I - "$USER_MODS/mod-list.json" "$TMP/mods/mod-list.json" "$EXTRA" "${RSP_MOD:-}" <<'PY'
 import json, sys
 mods = json.load(open(sys.argv[1]))["mods"]
-ours = ["auto-train-manager", "atm-deadlock"] + ([sys.argv[3]] if sys.argv[3] else [])
+ours = ["auto-train-manager", "atm-deadlock"] + ([sys.argv[3]] if sys.argv[3] else []) + (["RailSignalPlanner"] if sys.argv[4] else [])
 mods = [m for m in mods if m["name"] not in ours] + [{"name": n, "enabled": True} for n in ours]
 json.dump({"mods": mods}, open(sys.argv[2], "w"), indent=1)
 PY
