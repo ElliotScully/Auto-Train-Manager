@@ -6,9 +6,10 @@ remote.add_interface("auto-train-manager", {
   collect = function(surface_index, force_name, area)
     return planner.collect(game.get_surface(surface_index), game.forces[force_name], area)
   end,
-  plan = function(surface_index, force_name, area, train_length)
+  -- tuning: planner knobs (see planner.start), e.g. { zone_gap = 30 }.
+  plan = function(surface_index, force_name, area, train_length, tuning)
     return planner.plan(game.get_surface(surface_index), game.forces[force_name], area,
-      { train_length = train_length })
+      { train_length = train_length, tuning = tuning })
   end,
   -- player_index may be nil for scripted runs (no undo, messages to everyone).
   execute = function(player_index, plan, opts)

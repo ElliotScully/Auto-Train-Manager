@@ -84,7 +84,8 @@ end
 local function area(x0, y0, x1, y1) return { left_top = { x = x0, y = y0 }, right_bottom = { x = x1, y = y1 } } end
 
 local function plan(surface, a, length)
-  return remote.call("auto-train-manager", "plan", surface.index, force.name, a, length or L)
+  -- The cases check junction zones: group junctions closer than a train.
+  return remote.call("auto-train-manager", "plan", surface.index, force.name, a, length or L, { zone_gap = length or L })
 end
 
 local function count(list, pred)

@@ -9,7 +9,11 @@ local rail_graph = require("__auto-train-manager__.scripts.rail_graph")
 
 local CHECK = 300          -- ticks between checks
 local STUCK = 3600         -- waiting at a signal this long counts as stuck
+local SAMPLE = 60          -- ticks between wait samples
 local REBUILD = script.active_mods["atm-deadlock-keep"] == nil
+-- Planner knobs as JSON, from the startup setting of the atm-deadlock-opts
+-- marker mod (tests/deadlock.sh <save> <ticks> '<json>').
+local TUNING = settings.startup["atm-dl-tuning"] and helpers.json_to_table(settings.startup["atm-dl-tuning"].value) or nil
 
 local function out(...)
   local parts = { ... }
@@ -33,7 +37,7 @@ local function rebuild()
     x0, y0 = math.min(x0, e.position.x), math.min(y0, e.position.y)
     x1, y1 = math.max(x1, e.position.x), math.max(y1, e.position.y)
   end
-  local plan = planner.plan(surface, force, { { x0 - 1, y0 - 1 }, { x1 + 1, y1 + 1 } })
+  local plan = planner.plan(surface, force, { { x0 - 1, y0 - 1 }, { x1 + 1, y1 + 1 } }, { tuning = TUNING })
   executor.execute(nil, plan, { instant = true })
   out("rebuilt", #plan.placements, "placements", #plan.removals, "removals")
 end
@@ -64,6 +68,26 @@ script.on_event(defines.events.on_tick, function(event)
     end
     if REBUILD then rebuild() else out("kept original signals") end
     return
+  end
+  -- Stopped time: every SAMPLE ticks, each train waiting at a signal adds
+  -- SAMPLE ticks, to the total and to that signal (trains stuck for good
+  -- are counted apart, so one lockup does not swamp the measure).
+  if event.tick % SAMPLE == 0 then
+    storage.wait = storage.wait or { total = 0, chain = 0, rail = 0, by_signal = {} }
+    local w = storage.wait
+    for _, train in ipairs(game.train_manager.get_trains { surface = game.surfaces.nauvis }) do
+      if not train.manual_mode and train.state == defines.train_state.wait_signal
+          and not storage.reported[train.id] then
+        w.total = w.total + SAMPLE
+        local signal = train.signal
+        if signal and signal.valid then
+          local chain = signal.type == "rail-chain-signal"
+          w[chain and "chain" or "rail"] = w[chain and "chain" or "rail"] + SAMPLE
+          local key = (chain and "chain" or "rail") .. fmt(signal.position)
+          w.by_signal[key] = (w.by_signal[key] or 0) + SAMPLE
+        end
+      end
+    end
   end
   if event.tick % CHECK ~= 0 then return end
   local now = {}
@@ -97,6 +121,14 @@ script.on_event(defines.events.on_tick, function(event)
   if event.tick % 18000 == 0 then
     local stuck = 0
     for _, since in pairs(now) do if event.tick - since >= STUCK then stuck = stuck + 1 end end
-    out("tick", event.tick, "waiting", waiting_count, "stuck", stuck, "station_arrivals", storage.arrivals or 0)
+    local w = storage.wait
+    out("tick", event.tick, "waiting", waiting_count, "stuck", stuck, "station_arrivals", storage.arrivals or 0,
+      "signal_wait_s", math.floor(w.total / 60), "chain_s", math.floor(w.chain / 60), "rail_s", math.floor(w.rail / 60))
+    local keys = {}
+    for key in pairs(w.by_signal) do keys[#keys + 1] = key end
+    table.sort(keys, function(a, b) return w.by_signal[a] > w.by_signal[b] end)
+    local top = {}
+    for k = 1, math.min(12, #keys) do top[#top + 1] = keys[k] .. "=" .. math.floor(w.by_signal[keys[k]] / 60) end
+    out("top_waits", table.concat(top, " "))
   end
 end)

@@ -167,9 +167,10 @@ local function merge_short_gaps(ctx, paths, feeds_station)
     return c
   end
   for _, path in ipairs(paths) do
+    local gap = ctx.tuning.zone_gap or settings.global["atm-zone-gap"].value
     if path.start_kind == "exit" and path.end_kind == "entry"
-      and path.length < ctx.train_length
-      and (path.length < ctx.train_length / 2 or not feeds_station[path.end_cluster]) then
+      and path.length < gap
+      and (path.length < gap / 2 or not feeds_station[path.end_cluster]) then
       local from, to = root(start_cluster(ctx, path)), root(path.end_cluster)
       if from ~= to then alias[to] = from end
       local last = path.rails[#path.rails]
@@ -644,7 +645,7 @@ local function prune_round(ctx, list)
       end
     end
     local changed = next(drop) ~= nil
-    if not changed then
+    if not changed and ctx.tuning.inner_splits ~= "all" then
       local blocks = {}
       for root in pairs(ins) do blocks[#blocks + 1] = root end
       for root in pairs(outs) do if not ins[root] then blocks[#blocks + 1] = root end end
@@ -734,13 +735,17 @@ local function place_mainline(ctx, path, placements, spot_for)
     local loc = spot_for(info)
     if loc then add_placement(placements, "rail", loc, "loop", info.location) end
   end
+  -- The first signal after a junction stays a train length out (a train
+  -- stopped there must clear the junction); further ones may be closer.
+  local spacing = ctx.tuning.mainline_spacing or L
   local last, chosen = 0, {}
   for k = 1, last_index do
     local d = path.dists[k]
     local r = path.rails[k]
     local info = ctx.graph.ends[r][ctx.toward[r]]
     local loc = spot_for(info)
-    if d - last >= L and (not needs_room or path.length - d >= L) and not near_stop(d) and loc then
+    local room = (#chosen == 0 and path.start_kind == "exit") and L or spacing
+    if d - last >= room and (not needs_room or path.length - d >= L) and not near_stop(d) and loc then
       chosen[#chosen + 1] = { loc = loc, joint = info.location }
       last = d
     end
@@ -965,9 +970,15 @@ STAGES[#STAGES + 1] = { name = "placements", run = function(job)
 
   for _, path in ipairs(paths) do
     place_mainline(ctx, path, placements, spot)
-    if path.start_kind == "exit" and path.end_kind == "entry" and path.length < train_length then
+    -- A short exit is only flagged when it is shorter than the grouping
+    -- distance (else it is the chosen trade: less waiting, a train may wait
+    -- with its tail in the junction behind).
+    local short_exit_limit = math.min(train_length, ctx.tuning.zone_gap or settings.global["atm-zone-gap"].value)
+    local station = feeds_station[path.end_cluster]
+    if path.start_kind == "exit" and path.end_kind == "entry"
+        and path.length < (station and train_length or short_exit_limit) then
       warnings[#warnings + 1] = {
-        kind = feeds_station[path.end_cluster] and "short_stacker_lane" or "short_exit",
+        kind = station and "short_stacker_lane" or "short_exit",
         position = copy_position(rails[path.start].position),
         rails = path_rail_entities(ctx, path),
       }
@@ -1098,6 +1109,9 @@ function M.start(surface, force, area, opts)
     area = rail_graph.normalize_area(area),
     -- nil: detected from the trains on or scheduled to the selected rails.
     train_length = opts and opts.train_length,
+    -- Test knobs (tests/deadlock.sh): zone_gap, mainline_spacing (tiles),
+    -- inner_splits = "all" (keep every split that separates something).
+    tuning = (opts and opts.tuning) or {},
     drive_side = (opts and opts.drive_side) or settings.global["atm-drive-side"].value,
     stage = 1,
     fraction = 0,
@@ -1108,6 +1122,7 @@ end
 -- Errors (a surface or force gone) propagate to the caller.
 function M.step(job)
   if job.done then return true end
+  job.tuning = job.tuning or {} -- jobs saved by an older version
   local stage = STAGES[job.stage]
   if not stage then return true end
   local surface, force = game.get_surface(job.surface_index), game.forces[job.force_name]
