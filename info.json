@@ -1,9 +1,9 @@
 {
   "name": "auto-train-manager",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "title": "Auto Train Manager",
-  "author": "dark",
+  "author": "DarkEden-Coding",
   "factorio_version": "2.1",
   "dependencies": ["base >= 2.1", "? elevated-rails"],
-  "description": "Selection tool that replans rail signals on one-way track: chain in, rail out, mainline blocks sized to your longest train."
+  "description": "Drag over your rails and get a complete signal layout: chain signals into junctions, rail signals out, blocks sized to your trains, two-way track handled. Preview, confirm, built by bots or instantly. Undo and multiplayer supported."
 }

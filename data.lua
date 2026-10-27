@@ -1,4 +1,4 @@
-local ICON = "__base__/graphics/icons/rail-signal.png"
+local ICONS = "__auto-train-manager__/graphics/icons/"
 
 local filters = {
   "straight-rail", "half-diagonal-rail", "curved-rail-a", "curved-rail-b",
@@ -12,7 +12,7 @@ data:extend({
   {
     type = "selection-tool",
     name = "atm-signal-planner",
-    icon = ICON,
+    icon = ICONS .. "signal-planner.png",
     icon_size = 64,
     flags = { "only-in-cursor", "not-stackable", "spawnable" },
     hidden = true,
@@ -40,10 +40,10 @@ data:extend({
     action = "spawn-item",
     item_to_spawn = "atm-signal-planner",
     associated_control_input = "atm-give-planner",
-    icon = ICON,
-    icon_size = 64,
-    small_icon = ICON,
-    small_icon_size = 64,
+    icon = ICONS .. "shortcut-x56.png",
+    icon_size = 56,
+    small_icon = ICONS .. "shortcut-x24.png",
+    small_icon_size = 24,
   },
   {
     type = "custom-input",

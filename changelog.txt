@@ -1,0 +1,17 @@
+---------------------------------------------------------------------------------------------------
+Version: 0.4.0
+Date: 2026-10-27
+  Info:
+    - First public release.
+  Features:
+    - Signal planner selection tool (shortcut bar, or Alt+S): drag over rails to plan their signals; Alt-drag clears the preview.
+    - Works out the travel direction of each track from existing signals, train stops, trains and the drive side setting.
+    - Chain signals into junctions, rail signals out of them; junctions and crossings split into separate blocks so several trains can use them at once.
+    - Plain track gets a signal at least every train length; the train length is detected from your trains (or set in mod settings).
+    - Two-way track becomes one block with chain signals at both ends, so trains never meet head-on.
+    - Keeps existing signals that already do their job, so a replan changes as little as possible.
+    - Preview with counts and warnings before anything changes; Confirm builds the plan with construction robots, or instantly (admin option).
+    - Large selections are planned over several ticks with a progress bar.
+    - Undo with Ctrl+Z (robot builds). Multiplayer safe.
+  Settings:
+    - Default train length, train length override, block margin, drive side, and the junction grouping distance.

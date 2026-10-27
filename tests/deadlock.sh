@@ -3,7 +3,7 @@
 # rail network instantly, and reports trains stuck at a signal for a minute.
 # Usage: tests/deadlock.sh <save.zip> [ticks=108000] [keep|'<tuning json>']
 #   keep: do not re-signal (baseline with the save's own signals).
-#   tuning json: planner knobs, e.g. '{"mainline_spacing":22}'.
+#   tuning json: planner knobs, e.g. '{"zone_gap":22}'.
 # The save is copied; the user's mods are only symlinked (read-only).
 set -euo pipefail
 

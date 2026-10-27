@@ -698,7 +698,7 @@ local function prune_round(ctx, list)
       end
     end
     local changed = next(drop) ~= nil
-    if not changed and ctx.tuning.inner_splits ~= "all" then
+    if not changed then
       local blocks = {}
       for root in pairs(ins) do blocks[#blocks + 1] = root end
       for root in pairs(outs) do if not ins[root] then blocks[#blocks + 1] = root end end
@@ -890,12 +890,12 @@ local function place_mainline(ctx, path, placements, spot_for)
     local loc = spot_for(info)
     if loc then add_placement(placements, "rail", loc, "loop", info.location) end
   end
-  -- The first signal after a junction stays a train length out (a train
-  -- stopped there must clear the junction); further ones may be closer.
+  -- Signals at least a train length apart, the first one a train length
+  -- after a junction (a train stopped there must clear the junction).
   -- An existing rail signal anywhere a signal may go is kept (extra blocks
   -- on plain track are harmless); new ones only fill gaps of `spacing`,
   -- and not right before a kept one.
-  local spacing = ctx.tuning.mainline_spacing or L
+  local spacing = L
   local joints = {}
   for k = 1, last_index do
     local d = path.dists[k]
@@ -1319,8 +1319,7 @@ function M.start(surface, force, area, opts)
     area = rail_graph.normalize_area(area),
     -- nil: detected from the trains on or scheduled to the selected rails.
     train_length = opts and opts.train_length,
-    -- Test knobs (tests/deadlock.sh): zone_gap, mainline_spacing (tiles),
-    -- inner_splits = "all" (keep every split that separates something).
+    -- Test knobs: zone_gap (tiles), instead of the atm-zone-gap setting.
     tuning = (opts and opts.tuning) or {},
     drive_side = (opts and opts.drive_side) or settings.global["atm-drive-side"].value,
     stage = 1,
