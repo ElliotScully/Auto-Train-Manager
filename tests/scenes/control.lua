@@ -21,6 +21,9 @@ local SAVE_SCENES = {
   { name = "save-stacker", cx = -462, cy = -285, half = 42 },
   { name = "save-big-junction", cx = -100, cy = 125, half = 40 },
   { name = "save-copper-smelter", cx = -190, cy = -255, half = 45 },
+  { name = "save-loop-crossing", cx = -560, cy = -235, half = 25 },
+  { name = "save-siding-fork", cx = -535, cy = -390, half = 35 },
+  { name = "save-two-way-pinch", cx = -195, cy = -370, half = 22 },
 }
 
 local force

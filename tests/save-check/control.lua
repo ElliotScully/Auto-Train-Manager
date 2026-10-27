@@ -79,6 +79,10 @@ local function is_clump(a, b)
   return true
 end
 
+local function signal_key(position, rail_layer)
+  return string.format("%g,%g,%d", position.x, position.y, rail_layer)
+end
+
 -- Invariants of the layout after the plan is applied: placement kinds match
 -- their roles (chain in, rail out) and no clumps. Returns the violation count.
 local function check_invariants(surface, force, plan)
@@ -91,10 +95,16 @@ local function check_invariants(surface, force, plan)
       out("violation kind", pl.kind, "for role", tostring(pl.role), "at", fmt(pl.position))
     end
   end
+  -- Existing signals the plan keeps stand in for a placement: judge them by its role.
+  local kept = {}
+  for _, pl in ipairs(plan.kept_placements) do
+    signals[#signals + 1] = { kind = pl.kind, role = pl.role, position = pl.position, direction = pl.direction }
+    kept[signal_key(pl.position, pl.rail_layer)] = true
+  end
   local removed = {}
   for _, e in ipairs(plan.removals) do removed[e.unit_number] = true end
   for _, e in ipairs(surface.find_entities_filtered{ area = plan.area, type = rail_graph.SIGNAL_TYPES, force = force }) do
-    if not removed[e.unit_number] then
+    if not removed[e.unit_number] and not kept[signal_key(e.position, e.rail_layer)] then
       signals[#signals + 1] = { kind = e.type == "rail-chain-signal" and "chain" or "rail", role = "existing",
         position = e.position, direction = e.direction }
     end
@@ -269,8 +279,96 @@ local function leg_reachability(legs)
   return result
 end
 
-local function signal_key(position, rail_layer)
-  return string.format("%g,%g,%d", position.x, position.y, rail_layer)
+local function shape_length(shape)
+  local length = 0
+  for k = 1, #shape - 1 do length = length + math.sqrt(dist2(shape[k], shape[k + 1])) end
+  return length
+end
+
+local function segments_cross(a, b, c, d)
+  local function side(p, q, r) return (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x) end
+  local d1, d2 = side(c, d, a), side(c, d, b)
+  local d3, d4 = side(a, b, c), side(a, b, d)
+  return ((d1 > 0 and d2 < 0) or (d1 < 0 and d2 > 0)) and ((d3 > 0 and d4 < 0) or (d3 < 0 and d4 > 0))
+end
+
+-- Rails of the plan that cross another rail (centre lines intersect away
+-- from any shared joint).
+local function crossing_rails(surface, rails)
+  local shapes, result = {}, {}
+  local function shape(rail)
+    local s = shapes[rail.unit_number]
+    if not s then
+      s = clusters.rail_shape(rail.get_rail_end(defines.rail_direction.front).location,
+        rail.get_rail_end(defines.rail_direction.back).location)
+      shapes[rail.unit_number] = s
+    end
+    return s
+  end
+  for _, rail in ipairs(rails) do
+    if rail.valid then
+      local p = shape(rail)
+      for _, other in ipairs(surface.find_entities_filtered{ position = rail.position, radius = 6, type = rail_graph.RAIL_TYPES }) do
+        if other ~= rail and other.get_rail_end(defines.rail_direction.front).location.rail_layer
+            == rail.get_rail_end(defines.rail_direction.front).location.rail_layer then
+          local q = shape(other)
+          for k = 1, #p - 1 do
+            for m = 1, #q - 1 do
+              if segments_cross(p[k], p[k + 1], q[m], q[m + 1]) then result[rail.unit_number] = rail end
+            end
+          end
+        end
+      end
+    end
+  end
+  return result, shape
+end
+
+-- Long crossing blocks: from every crossing rail, walks the rails of its
+-- engine block (through joints, either way) and reports blocks reaching
+-- more than TAIL tiles past the crossing. A train holds the crossing until
+-- it clears the whole block, so a long tail costs throughput.
+local TAIL = 16
+local function crossing_tails(surface, plan)
+  local crossing, shape = crossing_rails(surface, plan.rails)
+  local units = {}
+  for unit in pairs(crossing) do units[#units + 1] = unit end
+  table.sort(units)
+  local reported, long = {}, 0
+  for _, unit in ipairs(units) do
+    local start = crossing[unit]
+    if not reported[unit] then
+      local dist, queue, far, far_d = { [unit] = 0 }, { start }, start, 0
+      local head = 1
+      while head <= #queue do
+        local rail = queue[head]; head = head + 1
+        local d = dist[rail.unit_number]
+        if crossing[rail.unit_number] then reported[rail.unit_number] = true; d = 0; dist[rail.unit_number] = 0 end
+        for _, re in ipairs({ defines.rail_direction.front, defines.rail_direction.back }) do
+          for _, c in ipairs(CONNECTIONS) do
+            local cursor = rail.get_rail_end(re).make_copy()
+            if cursor.move_forward(c) and cursor.rail.is_rail_in_same_rail_block_as(start) then
+              local nd = d + shape_length(shape(cursor.rail))
+              local seen = dist[cursor.rail.unit_number]
+              if (not seen or nd < seen) and not crossing[cursor.rail.unit_number] then
+                dist[cursor.rail.unit_number] = nd
+                queue[#queue + 1] = cursor.rail
+                if nd > far_d then far, far_d = cursor.rail, nd end
+              elseif not seen then
+                dist[cursor.rail.unit_number] = 0
+                queue[#queue + 1] = cursor.rail
+              end
+            end
+          end
+        end
+      end
+      if far_d > TAIL then
+        long = long + 1
+        out("long_crossing_block at", fmt(start.position), "reaches", string.format("%.0f", far_d), "tiles to", fmt(far.position))
+      end
+    end
+  end
+  out("crossing_blocks_with_long_tail", long)
 end
 
 local function check_built(surface, force, plan, toward)
@@ -356,6 +454,7 @@ local function check_built(surface, force, plan, toward)
       end
     end
     out("stations", #plan.stops, "with_junction_in_block", blocked_stops)
+    crossing_tails(surface, plan)
     local reach_after = leg_reachability(legs)
     local lost, reachable = 0, 0
     for _, leg in ipairs(legs) do

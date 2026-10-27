@@ -71,6 +71,7 @@ local function walk(ctx, start)
       break
     elseif not (j and ctx.processed[j]) then
       path.end_kind = "boundary"
+      path.into_skipped = j ~= nil -- skipped (two-way) track inside the selection
       break
     elseif ctx.cluster_of[j] then
       path.end_kind = "entry"
@@ -279,12 +280,36 @@ local function shape_of(job, rail)
   return entry[1], entry[2], entry[3]
 end
 
+-- True when `loc` is a signal spot of a rail end at a joint other than `joint`.
+local function spot_of_other_joint(surface, loc, joint)
+  local p = loc.position
+  local function same(q) return math.abs(q.x - p.x) < 0.01 and math.abs(q.y - p.y) < 0.01 end
+  for _, rail in ipairs(surface.find_entities_filtered { position = p, radius = 4, type = rail_graph.RAIL_TYPES }) do
+    for _, rail_end in ipairs(rail_graph.ENDS) do
+      local re = rail.get_rail_end(rail_end)
+      local q = re.location.position
+      local here = math.abs(q.x - joint.position.x) < 0.01 and math.abs(q.y - joint.position.y) < 0.01
+      if not here and re.location.rail_layer == loc.rail_layer then
+        for _, other in ipairs({ re.out_signal_location, re.in_signal_location,
+            re.alternative_out_signal_location or false, re.alternative_in_signal_location or false }) do
+          if other and same(other.position) then return true end
+        end
+      end
+    end
+  end
+  return false
+end
+
 -- Where a signal guarding trains leaving through a rail end goes, or nil
 -- when the joint cannot take one. The joint must not lie under another rail.
 -- The engine offers a main spot and sometimes an alternative; the first one
 -- clear of other tracks and of other entities wins (a signal already there
 -- proves the spot; can_place_entity has no rail layer, so elevated spots
 -- skip that check). Results are cached in the job.
+-- Where the track goes on as one rail, that rail's entry spots guard the
+-- same trains: on a curve leaving a crossing they can be the only spots
+-- clear of the track just crossed. Such a spot can also be a spot of
+-- another joint (two lines crossing square): then it is left to that one.
 local function spot_for(job, info)
   local key = rail_graph.location_key(info.out_loc)
   local cached = job.spot_cache[key]
@@ -292,9 +317,18 @@ local function spot_for(job, info)
     local surface, force = game.get_surface(job.surface_index), game.forces[job.force_name]
     local function shape(rail) return shape_of(job, rail) end
     cached = false
+    local spots = { info.out_loc }
+    if info.alt_out_loc then spots[#spots + 1] = info.alt_out_loc end
+    local nb = info.neighbours and #info.neighbours == 1 and info.neighbours[1]
+    local beyond = nb and nb.index and job.graph.ends[nb.index][nb.rail_end]
+    if beyond and #beyond.neighbours == 1 then
+      for _, loc in ipairs({ beyond.in_loc, beyond.alt_in_loc or false }) do
+        if loc and not spot_of_other_joint(surface, loc, info.location) then spots[#spots + 1] = loc end
+      end
+    end
     if not joint_covered(surface, info.location, shape) then
-      for _, loc in ipairs({ info.out_loc, info.alt_out_loc }) do
-        if loc and not on_other_track(surface, loc, info.location, shape)
+      for _, loc in ipairs(spots) do
+        if not on_other_track(surface, loc, info.location, shape)
           and (loc.rail_layer ~= 0 or #rail_graph.signals_at(job.signals, loc) > 0
             or surface.can_place_entity {
               name = "rail-signal", position = loc.position, direction = loc.direction,
@@ -383,15 +417,25 @@ local function near_any(p, joints)
   return false
 end
 
--- True when rails i and j overlap or cross away from joints they share.
-local function rails_overlap(graph, shapes, i, j)
+-- Positions where rails i and j join: their ends meet in line. Ends at
+-- one spot at an angle are a track crossing right on a joint.
+local function shared_joints(graph, i, j)
   local shared = {}
   for _, ei in ipairs(rail_graph.ENDS) do
     for _, ej in ipairs(rail_graph.ENDS) do
-      local p, q = graph.ends[i][ei].location.position, graph.ends[j][ej].location.position
-      if math.abs(p.x - q.x) < 0.01 and math.abs(p.y - q.y) < 0.01 then shared[#shared + 1] = p end
+      local a, b = graph.ends[i][ei].location, graph.ends[j][ej].location
+      local p, q = a.position, b.position
+      if math.abs(p.x - q.x) < 0.01 and math.abs(p.y - q.y) < 0.01 and (a.direction - b.direction) % 8 == 0 then
+        shared[#shared + 1] = p
+      end
     end
   end
+  return shared
+end
+
+-- True when rails i and j overlap or cross away from joints they share.
+local function rails_overlap(graph, shapes, i, j)
+  local shared = shared_joints(graph, i, j)
   local a, b = shapes[i], shapes[j]
   for k = 1, #a - 1 do
     if not (near_any(a[k], shared) and near_any(a[k + 1], shared)) then
@@ -460,15 +504,22 @@ local function overlap_setup(ctx)
   ctx.ov = { keys = keys, buckets = buckets, shapes = shapes, next = 1, checked = {}, pairs = {} }
 end
 
-local function shares_joint(graph, i, j)
-  for _, ei in ipairs(rail_graph.ENDS) do
-    for _, ej in ipairs(rail_graph.ENDS) do
-      local p, q = graph.ends[i][ei].location.position, graph.ends[j][ej].location.position
-      if math.abs(p.x - q.x) < 0.01 and math.abs(p.y - q.y) < 0.01 then return true end
+-- True when the centre lines pass through each other. A curve peeling off
+-- a straight runs over the next straight without sharing a joint with it,
+-- but stays on one side: that is a fork or merge, not a crossing.
+local function shapes_cross(a, b)
+  local function cross(o, p, q) return (p.x - o.x) * (q.y - o.y) - (p.y - o.y) * (q.x - o.x) end
+  for k = 1, #a - 1 do
+    for m = 1, #b - 1 do
+      local d1, d2 = cross(a[k], a[k + 1], b[m]), cross(a[k], a[k + 1], b[m + 1])
+      local d3, d4 = cross(b[m], b[m + 1], a[k]), cross(b[m], b[m + 1], a[k + 1])
+      -- Touching counts (a crossing right on a joint), running in line does not.
+      if d1 * d2 <= 0 and d3 * d4 <= 0 and not (d1 == 0 and d2 == 0) then return true end
     end
   end
   return false
 end
+
 
 -- Checks up to `count` grid cells; returns true when every cell is done.
 local function overlap_step(ctx, count)
@@ -490,7 +541,7 @@ local function overlap_step(ctx, count)
               if i ~= j and not checked[pair] and layer_i == layer_j then
                 checked[pair] = true
                 if rails_overlap(graph, shapes, i, j) then
-                  pairs_[#pairs_ + 1] = { i, j, not shares_joint(graph, i, j) }
+                  pairs_[#pairs_ + 1] = { i, j, #shared_joints(graph, i, j) == 0 and shapes_cross(shapes[i], shapes[j]) }
                 end
               end
             end
@@ -565,10 +616,11 @@ end
 -- then prune (rounds until nothing changes):
 --  * a split whose sides are one engine block separates nothing;
 --  * a plain block (no fork, merge, crossing or station) needs no split at
---    both ends: it joins the block next to it. It stays apart from a
---    crossing just behind it (the crossing frees as soon as a train is
---    through, as it is the most contended part), else it joins the block
---    behind, so the split sits right before the next junction.
+--    both ends: it joins the block next to it. It joins the block ahead,
+--    so the junction behind frees as soon as a train is through and a
+--    train waiting further on (say for a station) never stands in it. A
+--    crossing ahead is the exception: it is the most contended part, so
+--    the block joins the one behind and the split sits right before it.
 -- One pruning round; returns the new list and whether anything changed.
 local function prune_round(ctx, list)
   do
@@ -609,7 +661,7 @@ local function prune_round(ctx, list)
           if not near_touched then
             local remove
             if #i_list > 0 and #o_list > 0 then
-              local keep_in = crossing[i_list[1].behind] and not crossing[o_list[1].ahead]
+              local keep_in = conflict[i_list[1].behind] and not crossing[o_list[1].ahead]
               remove = keep_in and o_list or i_list
             else
               remove = #i_list > 0 and i_list or o_list
@@ -652,7 +704,6 @@ end
 local function add_placement(placements, kind, loc, role, joint, sides)
   local key = rail_graph.location_key(loc)
   if placements.keys[key] then return end
-  placements.keys[key] = true
   placements.list[#placements.list + 1] = {
     kind = kind,
     position = copy_position(loc.position),
@@ -662,6 +713,7 @@ local function add_placement(placements, kind, loc, role, joint, sides)
     joint = { position = copy_position(joint.position), direction = joint.direction },
     sides = sides,
   }
+  placements.keys[key] = placements.list[#placements.list]
 end
 
 local function place_mainline(ctx, path, placements, spot_for)
@@ -682,16 +734,34 @@ local function place_mainline(ctx, path, placements, spot_for)
     local loc = spot_for(info)
     if loc then add_placement(placements, "rail", loc, "loop", info.location) end
   end
-  local last = 0
+  local last, chosen = 0, {}
   for k = 1, last_index do
     local d = path.dists[k]
     local r = path.rails[k]
     local info = ctx.graph.ends[r][ctx.toward[r]]
     local loc = spot_for(info)
     if d - last >= L and (not needs_room or path.length - d >= L) and not near_stop(d) and loc then
-      add_placement(placements, "rail", loc, "mainline", info.location)
+      chosen[#chosen + 1] = { loc = loc, joint = info.location }
       last = d
     end
+  end
+  -- Skipped two-way track keeps no signals at its ends, so the block after
+  -- the last signal runs into it and trains from both ways share it: a
+  -- chain signal lets a train in only when it can get through, else one
+  -- waiting inside would shut out the other way.
+  for n, c in ipairs(chosen) do
+    if path.into_skipped and n == #chosen then
+      add_placement(placements, "chain", c.loc, "entry", c.joint)
+    else
+      add_placement(placements, "rail", c.loc, "mainline", c.joint)
+    end
+  end
+  -- No signal of its own: the junction exit before it is that last signal.
+  if path.into_skipped and #chosen == 0 and path.start_kind == "exit" then
+    local pred = ctx.graph.ends[path.start][rail_graph.other_end(ctx.toward[path.start])].neighbours[1]
+    local loc = spot_for(ctx.graph.ends[pred.index][ctx.toward[pred.index]])
+    local exit = loc and placements.keys[rail_graph.location_key(loc)]
+    if exit and exit.role == "exit" then exit.kind, exit.role = "chain", "entry" end
   end
 end
 
