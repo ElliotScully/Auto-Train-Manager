@@ -327,6 +327,15 @@ local function spot_for(job, info)
         if loc and not spot_of_other_joint(surface, loc, info.location) then spots[#spots + 1] = loc end
       end
     end
+    -- A spot that already holds a signal goes first: keeping it is fewer changes.
+    local held = {}
+    for _, loc in ipairs(spots) do
+      if #rail_graph.signals_at(job.signals, loc) > 0 then held[#held + 1] = loc end
+    end
+    for _, loc in ipairs(spots) do
+      if #rail_graph.signals_at(job.signals, loc) == 0 then held[#held + 1] = loc end
+    end
+    spots = held
     if not joint_covered(surface, info.location, shape) then
       for _, loc in ipairs(spots) do
         if not on_other_track(surface, loc, info.location, shape)
@@ -737,17 +746,41 @@ local function place_mainline(ctx, path, placements, spot_for)
   end
   -- The first signal after a junction stays a train length out (a train
   -- stopped there must clear the junction); further ones may be closer.
+  -- An existing rail signal anywhere a signal may go is kept (extra blocks
+  -- on plain track are harmless); new ones only fill gaps of `spacing`,
+  -- and not right before a kept one.
   local spacing = ctx.tuning.mainline_spacing or L
-  local last, chosen = 0, {}
+  local joints = {}
   for k = 1, last_index do
     local d = path.dists[k]
     local r = path.rails[k]
     local info = ctx.graph.ends[r][ctx.toward[r]]
     local loc = spot_for(info)
+    local allowed = loc and (not needs_room or path.length - d >= L) and not near_stop(d)
+      and (path.start_kind ~= "exit" or d >= L)
+    local kept = false
+    if allowed then
+      for _, sg in ipairs(rail_graph.signals_at(ctx.signals, loc)) do
+        if sg.kind == "rail" and not sg.ghost then kept = true end
+      end
+    end
+    joints[k] = { d = d, loc = loc, joint = info.location, allowed = allowed, kept = kept }
+  end
+  local last, chosen, next_kept = 0, {}, nil
+  for k = 1, last_index do
+    local j = joints[k]
+    if next_kept and next_kept <= k then next_kept = nil end
+    if not next_kept then
+      for m = k + 1, last_index do
+        if joints[m].kept then next_kept = m; break end
+      end
+      next_kept = next_kept or math.huge
+    end
     local room = (#chosen == 0 and path.start_kind == "exit") and L or spacing
-    if d - last >= room and (not needs_room or path.length - d >= L) and not near_stop(d) and loc then
-      chosen[#chosen + 1] = { loc = loc, joint = info.location }
-      last = d
+    local soon = next_kept ~= math.huge and joints[next_kept].d - j.d <= spacing / 2
+    if j.kept or (j.allowed and j.d - last >= room and not soon) then
+      chosen[#chosen + 1] = { loc = j.loc, joint = j.joint }
+      last = j.d
     end
   end
   -- Skipped two-way track keeps no signals at its ends, so the block after

@@ -146,13 +146,37 @@ local cases = {}
 cases.straight_line = function()
   local s = new_surface("straight")
   local rails = line(s, 1, 0, 100)
-  signal_at(s, rails[1].get_rail_end(FRONT).out_signal_location)
+  signal_at(s, rails[1].get_rail_end(FRONT).out_signal_location, "rail-chain-signal")
   local p = plan(s, area(-5, -205, 5, 5))
-  check(#p.removals == 1, "existing interior signal should be removed, got " .. #p.removals)
+  check(#p.removals == 1, "existing chain signal on plain track should be removed, got " .. #p.removals)
   check(#p.placements >= 5, "too few mainline signals: " .. #p.placements)
   check(count(p.placements, function(pl) return pl.kind == "rail" and pl.position.x > 1 end) == #p.placements,
     "mainline signals must be rail signals on the right of travel")
   check_spacing(p.placements, "straight")
+  check_buildable(s, p)
+end
+
+-- Fewer changes: rail signals already on plain track stay (wherever a
+-- signal may go), and new ones only fill long gaps.
+cases.existing_signals_kept = function()
+  local s = new_surface("existing")
+  local rails = line(s, 1, 0, 100)
+  local old = {}
+  for _, k in ipairs({ 1, 13, 40, 52 }) do
+    old[#old + 1] = signal_at(s, rails[k].get_rail_end(FRONT).out_signal_location)
+  end
+  local p = plan(s, area(-5, -205, 5, 5))
+  check(#p.removals == 0, "existing rail signals on plain track should stay, removed " .. #p.removals)
+  check(#p.kept_placements == #old, "expected " .. #old .. " kept, got " .. #p.kept_placements)
+  -- Rails are 2 tiles: kept signals at 2, 26, 80 and 104 tiles; new ones
+  -- only where the gap is at least L, and not just before a kept one.
+  for _, pl in ipairs(p.placements) do
+    for _, o in ipairs(old) do
+      local ahead = pl.position.y - o.position.y -- > 0: the kept one comes later (trains run north)
+      check(not (ahead > 0 and ahead <= L / 2), "new signal right before a kept one at " .. serpent.line(pl.position))
+    end
+  end
+  check(#p.placements >= 2, "the long gaps should get new signals, got " .. #p.placements)
   check_buildable(s, p)
 end
 
@@ -312,7 +336,8 @@ cases.edge_signals_replaced = function()
   -- Selection covers rails 26..75 (northbound); joints at y=-50 and y=-150 are edges.
   local outside = signal_at(s, rails[25].get_rail_end(FRONT).out_signal_location) -- y=-49.5
   local edge = signal_at(s, rails[75].get_rail_end(FRONT).out_signal_location)    -- y=-149.5
-  local mid = signal_at(s, rails[45].get_rail_end(FRONT).out_signal_location)
+  -- A chain signal on plain track is wrong (a rail signal there would stay).
+  local mid = signal_at(s, rails[45].get_rail_end(FRONT).out_signal_location, "rail-chain-signal")
   local p = plan(s, area(-5, -150, 5, -50))
   check(count(p.removals, function(r) return r == mid end) == 1, "interior signal should be removed")
   check(count(p.removals, function(r) return r == edge end) == 1, "edge signal inside the selection should be removed")
@@ -450,7 +475,8 @@ end
 cases.bot_mode = function()
   local s = new_surface("bots")
   local rails = line(s, 1, 0, 80)
-  signal_at(s, rails[1].get_rail_end(FRONT).out_signal_location)
+  -- A chain signal on plain track is wrong, so it is removed.
+  signal_at(s, rails[1].get_rail_end(FRONT).out_signal_location, "rail-chain-signal")
   bypass(s, rails[20].get_rail_end(FRONT), 20)
   local a = area(-10, -170, 20, 5)
   local chain = nil
@@ -508,7 +534,7 @@ end
 cases.instant_mode = function()
   local s = new_surface("instant")
   local rails = line(s, 1, 0, 100)
-  local old = signal_at(s, rails[1].get_rail_end(FRONT).out_signal_location)
+  local old = signal_at(s, rails[1].get_rail_end(FRONT).out_signal_location, "rail-chain-signal")
   local p = plan(s, area(-5, -205, 5, 5))
   check(execute(p, { instant = true }) == nil, "instant mode should not create a job")
   check(not old.valid, "old signal not removed")
@@ -520,7 +546,7 @@ cases.instant_mode = function()
 end
 
 local CASE_ORDER = {
-  "straight_line", "fork_merge", "crossing", "t_junction_crossing_curves", "station_stacker", "station_siding_in_zone",
+  "straight_line", "existing_signals_kept", "fork_merge", "crossing", "t_junction_crossing_curves", "station_stacker", "station_siding_in_zone",
   "two_way_skipped", "edge_signals_replaced", "elevated_line",
   "two_way_spur", "double_track_drive_side", "train_direction",
   "bot_mode", "instant_mode",
