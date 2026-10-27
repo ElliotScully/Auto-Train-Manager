@@ -9,6 +9,7 @@ local COLORS = {
   removal = { 1.0, 0.15, 0.15 },
   warning = { 1.0, 0.6, 0.1 },
   two_way = { 0.6, 0.6, 0.6 },
+  two_way_block = { 0.4, 0.7, 1 },
   unknown_direction = { 0.7, 0.3, 0.9 },
 }
 
@@ -86,7 +87,7 @@ local function draw_warnings(draw, warnings)
   return truncated
 end
 
-local WARNING_KINDS = { "two_way", "unknown_direction", "short_exit", "short_stacker_lane", "place_failed" }
+local WARNING_KINDS = { "two_way", "two_way_block", "unknown_direction", "short_exit", "short_stacker_lane", "place_failed" }
 
 local function warning_counts(warnings)
   local counts = {}

@@ -372,14 +372,21 @@ cases.two_way_spur = function()
   local e, spur = extend_all(s, rails[30].get_rail_end(FRONT), { 1, 1, -1, -1 }), {}
   for k = 1, 10 do e, spur[k] = extend(s, e, 0) end
   local mid = spur[5].get_rail_end(FRONT)
-  signal_at(s, mid.out_signal_location)
-  signal_at(s, mid.in_signal_location)
+  local inner = { signal_at(s, mid.out_signal_location), signal_at(s, mid.in_signal_location) }
   local p = plan(s, area(-10, -170, 30, 5))
   local processed = {}
   for _, r in ipairs(p.rails) do processed[r.unit_number] = true end
   for _, r in ipairs(rails) do check(processed[r.unit_number], "mainline rail skipped at y=" .. r.position.y) end
-  for _, r in ipairs(spur) do check(not processed[r.unit_number], "two-way spur rail processed") end
-  check(has_warning(p, "two_way"), "two_way warning missing")
+  for _, r in ipairs(spur) do check(not processed[r.unit_number], "two-way spur rail processed as one-way") end
+  -- The spur is one block: a pair where it leaves the line (chain in, and
+  -- a signal out), its own signals gone.
+  check(has_warning(p, "two_way_block"), "two_way_block warning missing")
+  check(count(p.placements, function(pl) return pl.role == "two_way_entry" and pl.kind == "chain" end) == 1,
+    "expected one chain signal into the spur")
+  check(count(p.placements, function(pl) return pl.role == "two_way_exit" end) == 1, "expected one signal out of the spur")
+  for _, sg in ipairs(inner) do
+    check(count(p.removals, function(r) return r == sg end) == 1, "signal inside the two-way spur not removed")
+  end
   check(count(p.placements, function(pl) return pl.position.x > 1 and pl.position.x < 3 end) >= 3,
     "mainline signals missing")
   check_buildable(s, p)

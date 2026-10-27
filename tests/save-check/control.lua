@@ -47,7 +47,7 @@ end
 
 -- Two straight rails: the tiniest gap between two junction pieces.
 local CLUMP_DISTANCE = 4
-local EXPECTED_KIND = { entry = "chain", internal = "chain", boundary = true, exit = "rail", stacker_exit = "rail", mainline = "rail", loop = "rail" }
+local EXPECTED_KIND = { entry = "chain", internal = "chain", boundary = true, two_way_entry = "chain", two_way_exit = "chain", exit = "rail", stacker_exit = "rail", mainline = "rail", loop = "rail" }
 -- Signals sharing a joint on purpose: the inputs of a merge, the branches of a fork.
 local SAME_JOINT_ROLES = { entry = "merge", stacker_exit = "merge", exit = "fork" }
 
@@ -70,8 +70,8 @@ local function is_clump(a, b)
   -- Side by side on neighbouring tracks, not one after the other.
   if math.abs(dx * ty - dy * tx) > 1.5 then return false end
   -- Signals in travel order through one zone: entry, internal splits, exit.
-  local INTO = { entry = true, stacker_exit = true, internal = true }
-  local OUT = { exit = true, internal = true }
+  local INTO = { entry = true, stacker_exit = true, internal = true, two_way_entry = true }
+  local OUT = { exit = true, internal = true, two_way_exit = true }
   if (INTO[a.role] and OUT[b.role] and ahead > 0)
     or (OUT[a.role] and INTO[b.role] and ahead < 0) then
     return false

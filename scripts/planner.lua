@@ -99,6 +99,7 @@ local function find_paths(ctx)
       if not pred_is_path then
         local path = walk(ctx, i)
         path.start_kind = (pred_index and ctx.processed[pred_index]) and "exit" or "boundary"
+        path.after_two_way = pred_index ~= nil and ctx.two_way[pred_index] == true
         paths[#paths + 1] = path
       end
     end
@@ -301,12 +302,39 @@ local function spot_of_other_joint(surface, loc, joint)
   return false
 end
 
+-- The first usable spot of `spots` for a signal at `joint`, or false. The
+-- joint must not lie under another rail; a spot must be clear of other
+-- tracks and of other entities (a signal already there proves the spot;
+-- can_place_entity has no rail layer, so elevated spots skip that check).
+-- A spot that already holds a signal goes first: keeping it is fewer changes.
+local function usable_spot(job, joint, spots)
+  local surface, force = game.get_surface(job.surface_index), game.forces[job.force_name]
+  local function shape(rail) return shape_of(job, rail) end
+  if joint_covered(surface, joint, shape) then return false end
+  local ordered = {}
+  for _, loc in ipairs(spots) do
+    if #rail_graph.signals_at(job.signals, loc) > 0 then ordered[#ordered + 1] = loc end
+  end
+  for _, loc in ipairs(spots) do
+    if #rail_graph.signals_at(job.signals, loc) == 0 then ordered[#ordered + 1] = loc end
+  end
+  for _, loc in ipairs(ordered) do
+    if not on_other_track(surface, loc, joint, shape)
+      and (loc.rail_layer ~= 0 or #rail_graph.signals_at(job.signals, loc) > 0
+        or surface.can_place_entity {
+          name = "rail-signal", position = loc.position, direction = loc.direction,
+          force = force, build_check_type = defines.build_check_type.script_ghost,
+        }
+        or only_signals_at(surface, loc.position)) then
+      return loc
+    end
+  end
+  return false
+end
+
 -- Where a signal guarding trains leaving through a rail end goes, or nil
--- when the joint cannot take one. The joint must not lie under another rail.
--- The engine offers a main spot and sometimes an alternative; the first one
--- clear of other tracks and of other entities wins (a signal already there
--- proves the spot; can_place_entity has no rail layer, so elevated spots
--- skip that check). Results are cached in the job.
+-- when the joint cannot take one: the end's main spot, else its
+-- alternative. Results are cached in the job.
 -- Where the track goes on as one rail, that rail's entry spots guard the
 -- same trains: on a curve leaving a crossing they can be the only spots
 -- clear of the track just crossed. Such a spot can also be a spot of
@@ -315,9 +343,7 @@ local function spot_for(job, info)
   local key = rail_graph.location_key(info.out_loc)
   local cached = job.spot_cache[key]
   if cached == nil then
-    local surface, force = game.get_surface(job.surface_index), game.forces[job.force_name]
-    local function shape(rail) return shape_of(job, rail) end
-    cached = false
+    local surface = game.get_surface(job.surface_index)
     local spots = { info.out_loc }
     if info.alt_out_loc then spots[#spots + 1] = info.alt_out_loc end
     local nb = info.neighbours and #info.neighbours == 1 and info.neighbours[1]
@@ -327,29 +353,21 @@ local function spot_for(job, info)
         if loc and not spot_of_other_joint(surface, loc, info.location) then spots[#spots + 1] = loc end
       end
     end
-    -- A spot that already holds a signal goes first: keeping it is fewer changes.
-    local held = {}
-    for _, loc in ipairs(spots) do
-      if #rail_graph.signals_at(job.signals, loc) > 0 then held[#held + 1] = loc end
-    end
-    for _, loc in ipairs(spots) do
-      if #rail_graph.signals_at(job.signals, loc) == 0 then held[#held + 1] = loc end
-    end
-    spots = held
-    if not joint_covered(surface, info.location, shape) then
-      for _, loc in ipairs(spots) do
-        if not on_other_track(surface, loc, info.location, shape)
-          and (loc.rail_layer ~= 0 or #rail_graph.signals_at(job.signals, loc) > 0
-            or surface.can_place_entity {
-              name = "rail-signal", position = loc.position, direction = loc.direction,
-              force = force, build_check_type = defines.build_check_type.script_ghost,
-            }
-            or only_signals_at(surface, loc.position)) then
-          cached = loc
-          break
-        end
-      end
-    end
+    cached = usable_spot(job, info.location, spots)
+    job.spot_cache[key] = cached
+  end
+  return cached or nil
+end
+
+-- Where a signal guarding trains entering a rail through one of its ends
+-- goes (the end's entry spots), or nil. Cached like spot_for.
+local function entry_spot_for(job, info)
+  local key = "in:" .. rail_graph.location_key(info.in_loc)
+  local cached = job.spot_cache[key]
+  if cached == nil then
+    local spots = { info.in_loc }
+    if info.alt_in_loc then spots[#spots + 1] = info.alt_in_loc end
+    cached = usable_spot(job, info.location, spots)
     job.spot_cache[key] = cached
   end
   return cached or nil
@@ -726,6 +744,72 @@ local function add_placement(placements, kind, loc, role, joint, sides)
   placements.keys[key] = placements.list[#placements.list]
 end
 
+-- Two-way track: each connected stretch becomes one block, closed off
+-- where it meets one-way track by a pair of signals on the two-way rail
+-- at that joint: a chain signal into the stretch (a train enters only when
+-- it can get through, so two never meet head-on and none waits inside)
+-- and a chain signal out of it (the track either side of a short stretch
+-- often overlaps the other direction's track, a junction the cluster
+-- search does not see, as the branching rail is the two-way one).
+-- Signals inside the stretch are removed. A stretch is left alone (its
+-- signals stay, none are added) when any end meets track outside the
+-- selection or of unknown direction, or meets one-way and two-way track at
+-- once, or cannot take both signals: a lone one-way signal would shut out
+-- one direction. Returns the rails of the stretches signalled. (The last
+-- signal before a stretch stays a chain signal, see place_mainline: the
+-- track just before it can be shared the same way.)
+local function place_two_way(job, placements)
+  local graph, processed, two_way = job.graph, job.processed, job.two_way
+  local seen, handled = {}, {}
+  for start = 1, #graph.rails do
+    if two_way[start] and not seen[start] then
+      local group, stack = {}, { start }
+      seen[start] = true
+      while #stack > 0 do
+        local r = table.remove(stack)
+        group[#group + 1] = r
+        for _, rail_end in ipairs(rail_graph.ENDS) do
+          for _, nb in ipairs(graph.ends[r][rail_end].neighbours) do
+            if nb.index and two_way[nb.index] and not seen[nb.index] then
+              seen[nb.index] = true
+              stack[#stack + 1] = nb.index
+            end
+          end
+        end
+      end
+      local ends, ok = {}, true
+      for _, r in ipairs(group) do
+        for _, rail_end in ipairs(rail_graph.ENDS) do
+          local info = graph.ends[r][rail_end]
+          local one_way, other = 0, 0
+          for _, nb in ipairs(info.neighbours) do
+            if nb.index and processed[nb.index] then
+              one_way = one_way + 1
+            elseif not (nb.index and two_way[nb.index]) then
+              other = other + 1
+            end
+          end
+          if other > 0 or (one_way > 0 and one_way < #info.neighbours) then
+            ok = false
+          elseif one_way > 0 then
+            local out_loc, in_loc = spot_for(job, info), entry_spot_for(job, info)
+            if not (out_loc and in_loc) then ok = false end
+            ends[#ends + 1] = { info = info, out_loc = out_loc, in_loc = in_loc }
+          end
+        end
+      end
+      if ok and #ends > 0 then
+        for _, e in ipairs(ends) do
+          add_placement(placements, "chain", e.in_loc, "two_way_entry", e.info.location)
+          add_placement(placements, "chain", e.out_loc, "two_way_exit", e.info.location)
+        end
+        for _, r in ipairs(group) do handled[r] = true end
+      end
+    end
+  end
+  return handled
+end
+
 local function place_mainline(ctx, path, placements, spot_for)
   local L = ctx.train_length
   local stops = stop_distances(ctx, path)
@@ -756,8 +840,9 @@ local function place_mainline(ctx, path, placements, spot_for)
     local r = path.rails[k]
     local info = ctx.graph.ends[r][ctx.toward[r]]
     local loc = spot_for(info)
+    local after_junction = path.start_kind == "exit" or path.after_two_way
     local allowed = loc and (not needs_room or path.length - d >= L) and not near_stop(d)
-      and (path.start_kind ~= "exit" or d >= L)
+      and (not after_junction or d >= L)
     local kept = false
     if allowed then
       for _, sg in ipairs(rail_graph.signals_at(ctx.signals, loc)) do
@@ -776,7 +861,7 @@ local function place_mainline(ctx, path, placements, spot_for)
       end
       next_kept = next_kept or math.huge
     end
-    local room = (#chosen == 0 and path.start_kind == "exit") and L or spacing
+    local room = (#chosen == 0 and (path.start_kind == "exit" or path.after_two_way)) and L or spacing
     local soon = next_kept ~= math.huge and joints[next_kept].d - j.d <= spacing / 2
     if j.kept or (j.allowed and j.d - last >= room and not soon) then
       chosen[#chosen + 1] = { loc = j.loc, joint = j.joint }
@@ -787,15 +872,16 @@ local function place_mainline(ctx, path, placements, spot_for)
   -- the last signal runs into it and trains from both ways share it: a
   -- chain signal lets a train in only when it can get through, else one
   -- waiting inside would shut out the other way.
+  local into_skipped = path.into_skipped
   for n, c in ipairs(chosen) do
-    if path.into_skipped and n == #chosen then
+    if into_skipped and n == #chosen then
       add_placement(placements, "chain", c.loc, "entry", c.joint)
     else
       add_placement(placements, "rail", c.loc, "mainline", c.joint)
     end
   end
   -- No signal of its own: the junction exit before it is that last signal.
-  if path.into_skipped and #chosen == 0 and path.start_kind == "exit" then
+  if into_skipped and #chosen == 0 and path.start_kind == "exit" then
     local pred = ctx.graph.ends[path.start][rail_graph.other_end(ctx.toward[path.start])].neighbours[1]
     local loc = spot_for(ctx.graph.ends[pred.index][ctx.toward[pred.index]])
     local exit = loc and placements.keys[rail_graph.location_key(loc)]
@@ -864,8 +950,11 @@ STAGES[#STAGES + 1] = { name = "direction", run = function(job, surface, force)
   job.toward = toward
   job.warnings = {}
   excluded_warnings(job.graph, status, job.warnings)
-  job.processed = {}
-  for i = 1, #job.rails do job.processed[i] = status[i] == "one_way" end
+  job.processed, job.two_way = {}, {}
+  for i = 1, #job.rails do
+    job.processed[i] = status[i] == "one_way"
+    job.two_way[i] = status[i] == "two_way" or nil
+  end
   return true
 end }
 
@@ -968,6 +1057,12 @@ STAGES[#STAGES + 1] = { name = "placements", run = function(job)
     end
   end
 
+  job.two_way_handled = place_two_way(job, placements)
+  for _, w in ipairs(warnings) do
+    local first = w.kind == "two_way" and w.rails[1] and graph.index_of[w.rails[1].unit_number]
+    if first and job.two_way_handled[first] then w.kind = "two_way_block" end
+  end
+
   -- Selection edges: every existing signal is removed, so each place where
   -- track leaves or enters the processed rails gets a new signal to keep
   -- the blocks inside apart from the track beyond. Leaving: a chain signal
@@ -1046,7 +1141,7 @@ STAGES[#STAGES + 1] = { name = "removals", run = function(job, surface, force)
   -- matches a placement exactly is left standing instead of being rebuilt.
   local processed_unit = {}
   for i = 1, #rails do
-    if processed[i] then processed_unit[rails[i].unit_number] = true end
+    if processed[i] or job.two_way_handled[i] then processed_unit[rails[i].unit_number] = true end
   end
   local function on_processed_track(entity, attached)
     if #attached > 0 then
@@ -1156,6 +1251,7 @@ end
 function M.step(job)
   if job.done then return true end
   job.tuning = job.tuning or {} -- jobs saved by an older version
+  job.two_way = job.two_way or {}
   local stage = STAGES[job.stage]
   if not stage then return true end
   local surface, force = game.get_surface(job.surface_index), game.forces[job.force_name]
