@@ -307,26 +307,35 @@ end
 -- tracks and of other entities (a signal already there proves the spot;
 -- can_place_entity has no rail layer, so elevated spots skip that check).
 -- A spot that already holds a signal goes first: keeping it is fewer changes.
+-- Each spot carries `owner`, the rail a signal there attaches to; the result
+-- is a copy of the location with it.
 local function usable_spot(job, joint, spots)
   local surface, force = game.get_surface(job.surface_index), game.forces[job.force_name]
   local function shape(rail) return shape_of(job, rail) end
   if joint_covered(surface, joint, shape) then return false end
+  -- A signal attached there proves the spot; a detached one proves nothing.
+  local function proven(loc)
+    for _, sg in ipairs(rail_graph.signals_at(job.signals, loc)) do
+      if not sg.ghost and not sg.detached then return true end
+    end
+    return false
+  end
   local ordered = {}
   for _, loc in ipairs(spots) do
-    if #rail_graph.signals_at(job.signals, loc) > 0 then ordered[#ordered + 1] = loc end
+    if proven(loc) then ordered[#ordered + 1] = loc end
   end
   for _, loc in ipairs(spots) do
-    if #rail_graph.signals_at(job.signals, loc) == 0 then ordered[#ordered + 1] = loc end
+    if not proven(loc) then ordered[#ordered + 1] = loc end
   end
   for _, loc in ipairs(ordered) do
     if not on_other_track(surface, loc, joint, shape)
-      and (loc.rail_layer ~= 0 or #rail_graph.signals_at(job.signals, loc) > 0
+      and (loc.rail_layer ~= 0 or proven(loc)
         or surface.can_place_entity {
           name = "rail-signal", position = loc.position, direction = loc.direction,
           force = force, build_check_type = defines.build_check_type.script_ghost,
         }
         or only_signals_at(surface, loc.position)) then
-      return loc
+      return { position = loc.position, direction = loc.direction, rail_layer = loc.rail_layer, owner = loc.owner }
     end
   end
   return false
@@ -344,16 +353,23 @@ local function spot_for(job, info)
   local cached = job.spot_cache[key]
   if cached == nil then
     local surface = game.get_surface(job.surface_index)
-    local spots = { info.out_loc }
-    if info.alt_out_loc then spots[#spots + 1] = info.alt_out_loc end
+    local function owned(loc, owner)
+      return { position = loc.position, direction = loc.direction, rail_layer = loc.rail_layer, owner = owner }
+    end
+    local spots = { owned(info.out_loc, info.index) }
+    if info.alt_out_loc then spots[#spots + 1] = owned(info.alt_out_loc, info.index) end
+    local own = usable_spot(job, info.location, spots)
     local nb = info.neighbours and #info.neighbours == 1 and info.neighbours[1]
     local beyond = nb and nb.index and job.graph.ends[nb.index][nb.rail_end]
     if beyond and #beyond.neighbours == 1 then
       for _, loc in ipairs({ beyond.in_loc, beyond.alt_in_loc or false }) do
-        if loc and not spot_of_other_joint(surface, loc, info.location) then spots[#spots + 1] = loc end
+        if loc and not spot_of_other_joint(surface, loc, info.location) then spots[#spots + 1] = owned(loc, nb.index) end
       end
     end
     cached = usable_spot(job, info.location, spots)
+    -- On the rail beyond: remember this rail's own spot, in case the rail
+    -- beyond gets another signal facing the same way (see one_per_rail).
+    if cached and own and cached.owner ~= own.owner then cached.fallback = own end
     job.spot_cache[key] = cached
   end
   return cached or nil
@@ -365,8 +381,10 @@ local function entry_spot_for(job, info)
   local key = "in:" .. rail_graph.location_key(info.in_loc)
   local cached = job.spot_cache[key]
   if cached == nil then
-    local spots = { info.in_loc }
-    if info.alt_in_loc then spots[#spots + 1] = info.alt_in_loc end
+    local spots = { { position = info.in_loc.position, direction = info.in_loc.direction, rail_layer = info.in_loc.rail_layer, owner = info.index } }
+    if info.alt_in_loc then
+      spots[2] = { position = info.alt_in_loc.position, direction = info.alt_in_loc.direction, rail_layer = info.alt_in_loc.rail_layer, owner = info.index }
+    end
     cached = usable_spot(job, info.location, spots)
     job.spot_cache[key] = cached
   end
@@ -588,7 +606,7 @@ local function overlap_step(ctx, count)
 end
 
 -- The engine's rail blocks once `placements` are built: rails join across
--- every joint without a signal, and overlapping or crossing rails share a
+-- a joint unless a signal stands on either one's end there, and overlapping or crossing rails share a
 -- block. Returns find(i) -> block root, plus per root: conflict (a fork,
 -- merge or crossing is inside) and crossing (a crossing is inside).
 local function model_blocks(ctx, placements)
@@ -602,21 +620,29 @@ local function model_blocks(ctx, placements)
   end
   local function union(i, j) parent[find(i)] = find(j) end
 
-  local signal_joints = {}
-  for _, p in ipairs(placements) do
-    signal_joints[string.format("%.2f,%.2f,%d", p.joint.position.x, p.joint.position.y, p.rail_layer)] = true
+  -- A signal belongs to the rail end whose spot it stands on, and cuts
+  -- that rail from the rails beyond the joint (either direction of travel).
+  -- At a merge, a signal on one input leaves the other input joined to the
+  -- output: the joint is not cut as a whole.
+  local placed = {}
+  for _, p in ipairs(placements) do placed[rail_graph.location_key(p)] = true end
+  local function guarded(info)
+    for _, loc in ipairs(rail_graph.signal_locations(info)) do
+      if placed[rail_graph.location_key(loc)] then return true end
+    end
+    return false
   end
   local branching = {}
   for i = 1, n do
     if processed[i] then
       for _, rail_end in ipairs(rail_graph.ENDS) do
         local info = graph.ends[i][rail_end]
-        local key = string.format("%.2f,%.2f,%d", info.location.position.x, info.location.position.y, info.location.rail_layer)
+        local cut = guarded(info)
         local count = 0
         for _, nb in ipairs(info.neighbours) do
           if nb.index and processed[nb.index] then
             count = count + 1
-            if not signal_joints[key] then union(i, nb.index) end
+            if not (cut or guarded(graph.ends[nb.index][nb.rail_end])) then union(i, nb.index) end
           end
         end
         -- Two rails continue from this end: a fork or merge lies on them.
@@ -740,8 +766,44 @@ local function add_placement(placements, kind, loc, role, joint, sides)
     role = role,
     joint = { position = copy_position(joint.position), direction = joint.direction },
     sides = sides,
+    owner = loc.owner,
+    fallback = loc.fallback,
   }
   placements.keys[key] = placements.list[#placements.list]
+end
+
+-- The engine attaches at most one signal per rail and direction: a second
+-- one (two signals at both ends of a short rail, facing the same way) is
+-- built but guards nothing. Such a pair always involves a spot borrowed
+-- from the rail beyond its joint; that one moves back to its own rail's
+-- spot, or goes when there is none.
+local function one_per_rail(list)
+  local function key(owner, direction) return owner and (owner .. "/" .. direction) end
+  local taken = {}
+  for _, p in ipairs(list) do
+    if not p.fallback then
+      local k = key(p.owner, p.direction)
+      if k then taken[k] = true end
+    end
+  end
+  local kept = {}
+  for _, p in ipairs(list) do
+    local f = p.fallback
+    p.fallback = nil
+    if not f then
+      kept[#kept + 1] = p
+    else
+      if taken[key(p.owner, p.direction)] then
+        p.position, p.direction, p.rail_layer, p.owner = copy_position(f.position), f.direction, f.rail_layer, f.owner
+      end
+      local k = key(p.owner, p.direction)
+      if not taken[k] then
+        taken[k] = true
+        kept[#kept + 1] = p
+      end
+    end
+  end
+  return kept
 end
 
 -- Two-way track: each connected stretch becomes one block, closed off
@@ -846,7 +908,7 @@ local function place_mainline(ctx, path, placements, spot_for)
     local kept = false
     if allowed then
       for _, sg in ipairs(rail_graph.signals_at(ctx.signals, loc)) do
-        if sg.kind == "rail" and not sg.ghost then kept = true end
+        if sg.kind == "rail" and not sg.ghost and not sg.detached then kept = true end
       end
     end
     joints[k] = { d = d, loc = loc, joint = info.location, allowed = allowed, kept = kept }
@@ -1130,6 +1192,7 @@ STAGES[#STAGES + 1] = { name = "blocks", run = function(job)
   job.placements.list = list
   if changed then return false end
   for _, p in ipairs(list) do p.sides, p.behind, p.ahead = nil, nil, nil end
+  job.placements.list = one_per_rail(list)
   return true
 end }
 
@@ -1161,8 +1224,11 @@ STAGES[#STAGES + 1] = { name = "removals", run = function(job, surface, force)
   end
   local candidates = {}
   for _, e in ipairs(surface.find_entities_filtered { area = area, type = rail_graph.SIGNAL_TYPES, force = force }) do
-    if on_processed_track(e, e.get_connected_rails()) then
+    local attached = e.get_connected_rails()
+    if on_processed_track(e, attached) then
       local kind = e.type == "rail-chain-signal" and "chain" or "rail"
+      -- A detached signal is never kept: it is removed and built again.
+      if #attached == 0 then kind = "detached" end
       candidates[#candidates + 1] = { signal = { entity = e }, key = kind .. "|" .. rail_graph.location_key(
         { position = e.position, direction = e.direction, rail_layer = e.rail_layer }) }
     end
@@ -1183,6 +1249,22 @@ STAGES[#STAGES + 1] = { name = "removals", run = function(job, surface, force)
   end
   local is_candidate = {}
   for _, c in ipairs(candidates) do is_candidate[c.signal.entity.unit_number] = true end
+  -- Rails (and the direction) a staying signal already holds: the engine
+  -- attaches one signal per rail and direction, so a new one there, on
+  -- another spot of that rail, would guard nothing (a selection edge cut
+  -- right beside an existing signal).
+  local held = {}
+  for _, list in pairs(job.signals.by_key) do
+    for _, sg in ipairs(list) do
+      local e = sg.entity
+      if not sg.ghost and e.valid and not is_candidate[e.unit_number] then
+        for _, r in ipairs(e.get_connected_rails()) do
+          local i = job.graph.index_of[r.unit_number]
+          if i then held[i .. "/" .. e.direction] = true end
+        end
+      end
+    end
+  end
   local kept_candidate, final_placements, kept_placements = {}, {}, {}
   for _, p in ipairs(placements.list) do
     local n = candidate_by_key[p.kind .. "|" .. rail_graph.location_key(p)]
@@ -1197,7 +1279,7 @@ STAGES[#STAGES + 1] = { name = "removals", run = function(job, surface, force)
     elseif n and not kept_candidate[n] then
       kept_candidate[n] = true
       kept_placements[#kept_placements + 1] = p
-    else
+    elseif not (p.owner and held[p.owner .. "/" .. p.direction]) then
       final_placements[#final_placements + 1] = p
     end
   end

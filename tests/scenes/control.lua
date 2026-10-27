@@ -235,7 +235,7 @@ local function dump(name, surface, area, built)
     -- rail with an end at that joint is on one side or the other.
     local connected = e.get_connected_rails()
     local seen_blocks, n_blocks, joint = {}, 0, nil
-    for _, r in ipairs(surface.find_entities_filtered { position = e.position, radius = 7, type = rail_graph.RAIL_TYPES }) do
+    for _, r in ipairs(surface.find_entities_filtered { position = e.position, radius = 10, type = rail_graph.RAIL_TYPES }) do
       for _, re in ipairs({ FRONT, BACK }) do
         local rail_end = r.get_rail_end(re)
         for _, field in ipairs({ "out_signal_location", "in_signal_location",
@@ -254,7 +254,7 @@ local function dump(name, surface, area, built)
     if joint then
       local angle = e.direction * math.pi / 8
       local tx, ty = -math.sin(angle), math.cos(angle)
-      for _, r in ipairs(surface.find_entities_filtered { position = joint.position, radius = 6, type = rail_graph.RAIL_TYPES }) do
+      for _, r in ipairs(surface.find_entities_filtered { position = joint.position, radius = 10, type = rail_graph.RAIL_TYPES }) do
         for _, re in ipairs({ FRONT, BACK }) do
           local loc = r.get_rail_end(re).location
           local p = loc.position
@@ -297,6 +297,16 @@ script.on_event(defines.events.on_tick, function()
       local any = game.surfaces.nauvis.find_entities_filtered { type = rail_graph.RAIL_TYPES, force = force, limit = 1 }
       if #any > 0 then state.save = plan_and_build(game.surfaces.nauvis) end
     end
+    -- Blueprint surfaces from tests/bp_check.sh: each is planned and dumped whole.
+    state.bp = {}
+    for _, surface in pairs(game.surfaces) do
+      if surface.name:match("^bp%d+$") then
+        local rails = surface.find_entities_filtered { type = rail_graph.RAIL_TYPES, force = force }
+        if #rails > 0 then
+          state.bp[#state.bp + 1] = { surface = surface, area = bbox(rails), built = plan_and_build(surface) }
+        end
+      end
+    end
   elseif state.tick == 3 then
     for _, scene in ipairs(SYNTH) do dump(scene.name, game.surfaces["atm-scenes"], scene.area, state.lab) end
     if state.save then
@@ -306,6 +316,7 @@ script.on_event(defines.events.on_tick, function()
           right_bottom = { x = scene.cx + scene.half, y = scene.cy + scene.half } }, state.save)
       end
     end
+    for _, bp in ipairs(state.bp) do dump(bp.surface.name, bp.surface, bp.area, bp.built) end
     helpers.write_file(DIR .. "done.txt", "done\n")
     print("ATM-SCENES DONE")
   end

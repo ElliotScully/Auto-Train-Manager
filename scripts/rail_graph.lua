@@ -128,7 +128,7 @@ local function end_info(rail, rail_end, index_of)
   return info
 end
 
--- graph.ends[i][end] = { location, out_loc, in_loc, alt_out_loc, alt_in_loc,
+-- graph.ends[i][end] = { index = i, location, out_loc, in_loc, alt_out_loc, alt_in_loc,
 --                        neighbours = { {rail, index|nil, rail_end}, ... } }
 -- Built in two parts so a plan can spread the work over ticks:
 -- M.new_graph, then M.build_ends(graph, i) for every rail.
@@ -141,6 +141,7 @@ end
 function M.build_ends(graph, i)
   local rail = graph.rails[i]
   graph.ends[i] = { [FRONT] = end_info(rail, FRONT, graph.index_of), [BACK] = end_info(rail, BACK, graph.index_of) }
+  graph.ends[i][FRONT].index, graph.ends[i][BACK].index = i, i
 end
 
 function M.build(rails)
@@ -183,7 +184,8 @@ function M.index_signals(surface, force, area)
     list[#list + 1] = s
   end
   for _, e in ipairs(surface.find_entities_filtered{ area = search, type = M.SIGNAL_TYPES, force = force }) do
-    add({ entity = e, type = e.type, ghost = false, layer = e.rail_layer })
+    -- detached: built where no rail takes it (it guards nothing).
+    add({ entity = e, type = e.type, ghost = false, layer = e.rail_layer, detached = #e.get_connected_rails() == 0 })
   end
   for _, e in ipairs(surface.find_entities_filtered{ area = search, type = "entity-ghost", ghost_type = M.SIGNAL_TYPES, force = force }) do
     add({ entity = e, type = e.ghost_type, ghost = true })
@@ -191,7 +193,7 @@ function M.index_signals(surface, force, area)
   return { by_key = by_key }
 end
 
--- Signals of the index at a location: array of { entity, kind, ghost }.
+-- Signals of the index at a location: array of { entity, kind, ghost, detached }.
 function M.signals_at(index, loc)
   local result = {}
   for _, s in ipairs(index.by_key[xyd_key(loc.position, loc.direction)] or {}) do

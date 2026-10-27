@@ -208,22 +208,43 @@ local function junction_in_stop_block(stop)
   return nil
 end
 
--- True when the rails meeting at a signal's joint are all in one engine
--- block: the signal separates nothing.
-local function splits_nothing(surface, e, joint)
-  local rails = {}
-  for _, r in ipairs(surface.find_entities_filtered{ position = joint, radius = 6, type = rail_graph.RAIL_TYPES }) do
-    for _, re in ipairs({ defines.rail_direction.front, defines.rail_direction.back }) do
-      local p = r.get_rail_end(re).location.position
-      if math.abs(p.x - joint.x) < 0.01 and math.abs(p.y - joint.y) < 0.01 and r.get_rail_end(re).location.rail_layer == e.rail_layer then
-        rails[#rails + 1] = r
+-- True when the signal separates nothing: removing it (for a moment; the
+-- engine updates rail blocks at once) merges no two rails around it that
+-- were in different blocks. Exact, whichever joint the signal belongs to
+-- (on short legacy diagonals one spot serves both ends of a rail).
+-- (Radius 10: a rail ramp is 16 tiles long, its centre 8 from its ends.)
+local function splits_nothing(surface, e)
+  local rails = surface.find_entities_filtered{ position = e.position, radius = 10, type = rail_graph.RAIL_TYPES }
+  local apart = {}
+  for i = 1, #rails do
+    for j = i + 1, #rails do
+      if not rails[i].is_rail_in_same_rail_block_as(rails[j]) then apart[#apart + 1] = { rails[i], rails[j] } end
+    end
+  end
+  -- A signal facing the other way on the same rail is its partner at a
+  -- two-way joint: the pair splits the joint together, so both go.
+  local own = {}
+  for _, r in ipairs(e.get_connected_rails()) do own[r.unit_number] = true end
+  local gone = { e }
+  for _, o in ipairs(surface.find_entities_filtered{ position = e.position, radius = 4, type = rail_graph.SIGNAL_TYPES }) do
+    if o ~= e and (o.direction - e.direction) % 16 == 8 then
+      for _, r in ipairs(o.get_connected_rails()) do
+        if own[r.unit_number] then gone[#gone + 1] = o; break end
       end
     end
   end
-  for k = 2, #rails do
-    if not rails[1].is_rail_in_same_rail_block_as(rails[k]) then return false end
+  local specs = {}
+  for _, g in ipairs(gone) do
+    specs[#specs + 1] = { name = g.name, position = g.position, direction = g.direction, rail_layer = g.rail_layer, force = g.force }
+    g.destroy()
   end
-  return #rails > 1
+  local merged = false
+  for _, pair in ipairs(apart) do
+    if pair[1].is_rail_in_same_rail_block_as(pair[2]) then merged = true; break end
+  end
+  local back = surface.create_entity(specs[1])
+  for k = 2, #specs do surface.create_entity(specs[k]) end
+  return not merged, back
 end
 
 -- Every consecutive pair of stations in every train schedule on the
@@ -385,6 +406,7 @@ local function check_built(surface, force, plan, toward)
   executor.execute(nil, plan, { instant = true })
 
   pending_checks[#pending_checks + 1] = function()
+    out("built_check", surface.name)
     local failed = 0
     for _, w in ipairs(plan.warnings) do
       if w.kind == "place_failed" then
@@ -395,16 +417,25 @@ local function check_built(surface, force, plan, toward)
     local planned = {}
     for _, pl in ipairs(plan.placements) do planned[signal_key(pl.position, pl.rail_layer)] = pl end
     local built, turned, detached, wrong_way, crowded, useless = 0, 0, 0, 0, 0, 0
+    local found = {}
     for _, e in ipairs(surface.find_entities_filtered{ area = scan, type = rail_graph.SIGNAL_TYPES, force = force }) do
-      local pl = planned[signal_key(e.position, e.rail_layer)]
-      if pl and not before[e.unit_number] then
+      found[#found + 1] = { e = e, position = e.position, direction = e.direction, new = not before[e.unit_number] }
+    end
+    for _, f in ipairs(found) do
+      -- splits_nothing rebuilds a signal's partner: look it up again.
+      local e = f.e.valid and f.e or surface.find_entities_filtered{ position = f.position, radius = 0.1,
+        type = rail_graph.SIGNAL_TYPES, direction = f.direction }[1]
+      local pl = e and planned[signal_key(e.position, e.rail_layer)]
+      if pl and f.new then
         local label = pl.kind .. "/" .. tostring(pl.role)
         built = built + 1
         if e.direction ~= pl.direction then
           turned = turned + 1
           out("violation turned", label, fmt(e.position), pl.direction, "->", e.direction)
         end
-        if splits_nothing(surface, e, pl.joint.position) then
+        local useless_here
+        useless_here, e = splits_nothing(surface, e)
+        if useless_here then
           useless = useless + 1
           out("violation splits_nothing", label, fmt(e.position))
         end
@@ -532,7 +563,9 @@ end
 
 script.on_event(defines.events.on_tick, function()
   if storage.atm_check_done then
-    if #pending_checks > 0 then
+    -- Rail blocks settle a tick or two after a big rebuild; check after 3.
+    storage.atm_wait = (storage.atm_wait or 0) + 1
+    if #pending_checks > 0 and storage.atm_wait >= 3 then
       for _, check in ipairs(pending_checks) do check() end
       pending_checks = {}
       out("DONE")
