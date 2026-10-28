@@ -606,6 +606,35 @@ cases.bot_mode = function()
   }
 end
 
+-- Un-pausing mid-job releases the trains at once. The job forgets them, so a
+-- train the player stops again afterwards stays stopped when the job ends.
+-- Scripted jobs have no owner, so this waits until bot_mode's job is over.
+cases.unpause_trains = function()
+  local s = new_surface("unpause")
+  line(s, 1, 0, 80)
+  local loco = create(s, { name = "locomotive", position = { 1, -40 }, direction = NORTH })
+  local train = loco.train
+  train.manual_mode = false
+
+  return {
+    { delay = 100, fn = function()
+      local p = plan(s, area(-5, -170, 5, 5))
+      check(execute(p), "bot mode should return a job id")
+      check(train.manual_mode, "train not paused")
+      remote.call("auto-train-manager", "unpause_trains", nil)
+      check(not train.manual_mode, "train still paused after un-pause")
+      train.manual_mode = true
+    end },
+    { delay = 5, fn = function()
+      for _, ghost in ipairs(s.find_entities_filtered { name = "entity-ghost" }) do ghost.destroy() end
+    end },
+    { delay = 61, fn = function()
+      -- At least one executor poll has run, and the job was done: it finished.
+      check(train.manual_mode, "finished job resumed a train it had let go")
+    end },
+  }
+end
+
 cases.instant_mode = function()
   local s = new_surface("instant")
   local rails = line(s, 1, 0, 100)
@@ -703,7 +732,7 @@ local CASE_ORDER = {
   "straight_line", "existing_signals_kept", "fork_merge", "crossing", "t_junction_crossing_curves", "station_stacker", "station_siding_in_zone",
   "two_way_skipped", "edge_signals_replaced", "edge_beside_outside_signal", "occupied_edge_spots", "occupied_signal_spots", "elevated_line",
   "two_way_spur", "double_track_drive_side", "train_direction",
-  "bot_mode", "instant_mode", "landfill_instant_mode", "landfill_bot_mode",
+  "bot_mode", "unpause_trains", "instant_mode", "landfill_instant_mode", "landfill_bot_mode",
 }
 
 -- Multi-tick cases: { name, steps, next_tick }.

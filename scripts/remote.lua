@@ -15,4 +15,8 @@ remote.add_interface("auto-train-manager", {
   execute = function(player_index, plan, opts)
     return executor.execute(player_index and game.get_player(player_index), plan, opts)
   end,
+  -- The build window's "Un-pause all trains" button; nil is the scripted jobs.
+  unpause_trains = function(player_index)
+    executor.unpause_trains(player_index)
+  end,
 })

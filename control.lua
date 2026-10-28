@@ -139,6 +139,8 @@ script.on_event(defines.events.on_gui_click, function(event)
     storage.atm_previews[player.index] = nil
   elseif element.name == "atm-cancel-plan" then
     cancel_job(player.index)
+  elseif element.name == "atm-unpause" then
+    executor.unpause_trains(player.index)
   end
 end)
 

@@ -1,4 +1,9 @@
 ---------------------------------------------------------------------------------------------------
+Version: 0.5.0
+Date: 2026-10-28
+  Features:
+    - Show a "Building signals" window while construction robots work: progress bar, steps done, trains paused, and an "Un-pause all trains" button to release the trains before the build finishes.
+---------------------------------------------------------------------------------------------------
 Version: 0.4.2
 Date: 2026-10-28
   Bugfixes:

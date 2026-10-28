@@ -4,6 +4,8 @@
 -- opts.instant for scripted use without a player).
 -- Bot jobs are tracked in storage.atm_jobs and polled every 60 ticks.
 
+local build_progress = require("scripts.build_progress")
+
 local M = {}
 
 local CHECK_INTERVAL = 60
@@ -213,7 +215,9 @@ local function execute_bots(player, plan, surface, force, tiles)
     ghosts = ghosts,
     removals = removals,
     upgrades = upgrades,
+    total = #ghosts + #removals + #upgrades,
   }
+  M.refresh_progress(player and player.index)
   notify(player, string.format(
     "Auto Train Manager: job %d started (%d removals, %d ghosts, %d upgrades, %d trains paused).",
     job_id, #removals, #ghosts, #upgrades, #paused))
@@ -240,17 +244,53 @@ function M.execute(player, plan, opts)
   return execute_bots(player, plan, surface, force, tiles)
 end
 
-local function job_done(job)
+-- Steps (ghosts to build, signals to remove or upgrade) the bots have not finished.
+local function pending_steps(job)
+  local pending = 0
   for _, ghost in ipairs(job.ghosts) do
-    if ghost.valid then return false end
+    if ghost.valid then pending = pending + 1 end
   end
   for _, entity in ipairs(job.removals) do
-    if entity.valid and entity.to_be_deconstructed() then return false end
+    if entity.valid and entity.to_be_deconstructed() then pending = pending + 1 end
   end
   for _, entity in ipairs(job.upgrades or {}) do
-    if entity.valid and entity.to_be_upgraded() then return false end
+    if entity.valid and entity.to_be_upgraded() then pending = pending + 1 end
   end
-  return true
+  return pending
+end
+
+local function job_done(job)
+  return pending_steps(job) == 0
+end
+
+-- Shows (or hides, when the player has no job left) the player's build window.
+function M.refresh_progress(player_index)
+  local player = player_index and game.get_player(player_index)
+  if not player then return end
+  local status = { total = 0, pending = 0, paused = 0 }
+  local has_job = false
+  for _, job in pairs(storage.atm_jobs) do
+    if job.player_index == player_index then
+      has_job = true
+      local pending = pending_steps(job)
+      status.total = status.total + math.max(job.total or 0, pending)
+      status.pending = status.pending + pending
+      status.paused = status.paused + #job.paused_trains
+    end
+  end
+  if has_job then build_progress.update(player, status) else build_progress.clear(player) end
+end
+
+-- Lets the player's paused trains go before the bots are done. A train the
+-- job no longer tracks is not touched again when the job finishes.
+function M.unpause_trains(player_index)
+  for _, job in pairs(storage.atm_jobs) do
+    if job.player_index == player_index then
+      resume_trains(job.paused_trains)
+      job.paused_trains = {}
+    end
+  end
+  M.refresh_progress(player_index)
 end
 
 local function finish(job_id, job, message)
@@ -267,6 +307,14 @@ function M.on_tick(event)
   local ids = {}
   for id in pairs(jobs) do ids[#ids + 1] = id end
   table.sort(ids)
+  local owners, seen = {}, {}
+  for _, id in ipairs(ids) do
+    local owner = jobs[id].player_index
+    if owner and not seen[owner] then
+      seen[owner] = true
+      owners[#owners + 1] = owner
+    end
+  end
   for _, id in ipairs(ids) do
     local job = jobs[id]
     if job_done(job) then
@@ -276,6 +324,7 @@ function M.on_tick(event)
         "Auto Train Manager: job %d timed out after 10 minutes, trains resumed. Unbuilt ghosts remain.", id))
     end
   end
+  for _, owner in ipairs(owners) do M.refresh_progress(owner) end
 end
 
 return M
