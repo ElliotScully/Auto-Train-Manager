@@ -76,7 +76,28 @@ local function warn_place_failed(player, plan, position)
   notify(player, "Auto Train Manager: could not place signal at " .. format_position(position))
 end
 
-local function execute_instant(player, plan, surface, force)
+-- Ground signals occupy one tile, which may be water beside a rail causeway.
+-- Use the surface's cover tile so water variants and force overrides work too.
+local function landfill_tiles(plan, surface, force)
+  local tiles, seen = {}, {}
+  for _, p in ipairs(plan.placements) do
+    if p.rail_layer == defines.rail_layer.ground then
+      local tile = surface.get_tile(p.position)
+      if tile.collides_with("water_tile") then
+        local cover = surface.get_default_cover_tile(force, tile.name) or tile.prototype.default_cover_tile
+        local key = tile.position.x .. "," .. tile.position.y
+        if cover and not seen[key] then
+          seen[key] = true
+          tiles[#tiles + 1] = { name = cover.name, position = tile.position }
+        end
+      end
+    end
+  end
+  return tiles
+end
+
+local function execute_instant(player, plan, surface, force, tiles)
+  if #tiles > 0 then surface.set_tiles(tiles, true, false) end
   local removed, placed = 0, 0
   for _, entity in ipairs(plan.removals) do
     if entity.valid then
@@ -125,7 +146,7 @@ local function find_swaps(plan)
   return swaps, swapped
 end
 
-local function execute_bots(player, plan, surface, force)
+local function execute_bots(player, plan, surface, force, tiles)
   local paused = pause_trains(find_trains_on_rails(surface, force, plan.rails))
   local swaps, swapped = find_swaps(plan)
 
@@ -149,6 +170,16 @@ local function execute_bots(player, plan, surface, force)
   end
 
   local ghosts, upgrades = {}, {}
+  for _, tile in ipairs(tiles) do
+    local ghost = surface.get_tile(tile.position).get_tile_ghosts(force)[1]
+    if not ghost then
+      ghost = surface.create_entity {
+        name = "tile-ghost", inner_name = tile.name, position = tile.position,
+        force = force, player = player, undo_index = next_undo_index(),
+      }
+    end
+    if ghost then ghosts[#ghosts + 1] = ghost end
+  end
   for i, p in ipairs(plan.placements) do
     local old = swaps[i]
     if old then
@@ -201,11 +232,12 @@ function M.execute(player, plan, opts)
     return nil
   end
   plan.warnings = plan.warnings or {}
+  local tiles = landfill_tiles(plan, surface, force)
   if is_instant(player, opts) then
-    execute_instant(player, plan, surface, force)
+    execute_instant(player, plan, surface, force, tiles)
     return nil
   end
-  return execute_bots(player, plan, surface, force)
+  return execute_bots(player, plan, surface, force, tiles)
 end
 
 local function job_done(job)

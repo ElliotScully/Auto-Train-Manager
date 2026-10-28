@@ -91,12 +91,13 @@ Bot mode details:
 - Before touching signals: for every train with a carriage on a plan rail: remember `{train_id, was_manual}`; set `manual_mode = true`, `speed = 0`. Skip trains already manual (don't resume them later).
 - All orders in a single tick: first action uses `undo_index = 0`, all following `undo_index = 1`, with `player = player`.
   - `entity.order_deconstruction(force, player, undo_index)` for each removal (for ghosts in removals just `destroy()` them).
+  - Ground signal spots on water get cover tile ghosts before signal ghosts, using the surface/force override or the tile prototype's default cover tile, normally landfill. Reuse existing tile ghosts and track them with the job. New tile ghosts join the same undo item. Elevated signals need no landfill.
   - `surface.create_entity{name="entity-ghost", inner_name="rail-signal"|"rail-chain-signal", position, direction, rail_layer, force, player, undo_index}`. If create fails (nil), add a `place_failed` warning, print it to the player.
 - A placement at the exact position+direction+layer of a removed real signal of the other kind uses `entity.order_upgrade{target, force, player, undo_index}` instead of deconstruct+ghost (a ghost over the old signal can be placed but not built until the old one is gone). Upgraded entities are tracked until invalid or `not to_be_upgraded()`.
 - Job finished when every created ghost is invalid (built or removed) AND every removal entity is invalid or `not to_be_deconstructed()`. Then restore trains (`manual_mode = false` only for trains we paused, look up via `game.train_manager.get_train_by_id`). Print a completion message.
 - Also finish (and restore trains) if 36000 ticks (10 min) pass — print a timeout notice.
 
-Instant mode: destroy removals, `create_entity{name=kind_entity, position, direction, rail_layer, force}`; no train pausing; job completes immediately.
+Instant mode: fill water under ground signal spots, destroy removals, `create_entity{name=kind_entity, position, direction, rail_layer, force}`; no train pausing; job completes immediately.
 
 ### scripts/preview.lua (UI agent)
 ```lua

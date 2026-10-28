@@ -552,11 +552,90 @@ cases.instant_mode = function()
   check(#s.find_entities_filtered { name = "entity-ghost" } == 0, "instant mode left ghosts")
 end
 
+-- Rails on a narrow causeway can have signal spots in the water beside it.
+local function water_signal_plan(name, elevated)
+  local s = new_surface(name)
+  local rails = line(s, 1, 0, 80, elevated and "elevated-straight-rail" or nil)
+  signal_at(s, rails[1].get_rail_end(FRONT).out_signal_location, "rail-chain-signal")
+  if not elevated then bypass(s, rails[20].get_rail_end(FRONT), 20) end
+  local a = area(-10, -170, 20, 5)
+  local p = plan(s, a)
+  check(#p.placements > 2, "too few shoreline placements")
+  check(elevated or count(p.placements, function(pl) return pl.kind == "chain" end) > 0,
+    "shoreline layout needs chain signals too")
+  local tiles = {}
+  for i, pl in ipairs(p.placements) do
+    -- Leave one spot dry to catch unnecessary landfill on land.
+    if i > 1 then
+      tiles[#tiles + 1] = { name = i % 2 == 0 and "water" or "deepwater", position = pl.position }
+    end
+  end
+  s.set_tiles(tiles, false, false)
+  local wet = plan(s, a)
+  check(#wet.placements == #p.placements, "water caused planned signals to be skipped")
+  return s, wet, p.placements[1]
+end
+
+cases.landfill_instant_mode = function()
+  for _, elevated in ipairs({ false, true }) do
+    local s, p, dry = water_signal_plan("landfill-instant-" .. tostring(elevated), elevated)
+    execute(p, { instant = true })
+    for _, pl in ipairs(p.placements) do
+      check(real_signal_at(s, pl), "missing instant signal over water")
+      if pl.position.x ~= dry.position.x or pl.position.y ~= dry.position.y then
+        check(s.get_tile(pl.position).name == "landfill" or elevated, "instant signal has no landfill")
+        check(not elevated or s.get_tile(pl.position).collides_with("water_tile"), "elevated signal filled water")
+      end
+    end
+    check(s.get_tile(dry.position).name == "lab-dark-1", "dry signal spot was changed")
+    check(#s.find_entities_filtered { name = "tile-ghost" } == 0, "instant mode left tile ghosts")
+  end
+end
+
+cases.landfill_bot_mode = function()
+  local s, p, dry = water_signal_plan("landfill-bots")
+  local loco = create(s, { name = "locomotive", position = { 1, -120 }, direction = NORTH })
+  loco.train.manual_mode = false
+  local wet
+  for _, pl in ipairs(p.placements) do
+    if s.get_tile(pl.position).collides_with("water_tile") then wet = pl break end
+  end
+  local existing = create(s, { name = "tile-ghost", inner_name = "landfill", position = wet.position })
+  execute(p)
+  check(existing.valid, "existing landfill ghost was replaced")
+  local tiles = s.find_entities_filtered { name = "tile-ghost" }
+  check(#tiles == #p.placements - 1, "missing or duplicate landfill ghosts")
+  check(s.get_tile(dry.position).name == "lab-dark-1", "dry signal spot was changed")
+  for _, pl in ipairs(p.placements) do
+    if s.get_tile(pl.position).collides_with("water_tile") then
+      check(#s.get_tile(pl.position).get_tile_ghosts(force) == 1, "signal has no landfill ghost below it")
+    end
+  end
+  return {
+    { delay = 61, fn = function()
+      check(loco.train.manual_mode, "train resumed before landfill was built")
+      for _, tile in ipairs(tiles) do
+        tile.revive()
+        check(not tile.valid, "landfill ghost could not be built")
+      end
+      for _, r in ipairs(p.removals) do if r.valid then r.destroy() end end
+      for _, ghost in ipairs(s.find_entities_filtered { name = "entity-ghost" }) do
+        local _, built = ghost.revive()
+        check(built, "signal ghost could not be built on landfill")
+      end
+    end },
+    { delay = 70, fn = function()
+      check(not loco.train.manual_mode, "train did not resume after shoreline construction")
+      for _, pl in ipairs(p.placements) do check(real_signal_at(s, pl), "missing shoreline signal") end
+    end },
+  }
+end
+
 local CASE_ORDER = {
   "straight_line", "existing_signals_kept", "fork_merge", "crossing", "t_junction_crossing_curves", "station_stacker", "station_siding_in_zone",
   "two_way_skipped", "edge_signals_replaced", "elevated_line",
   "two_way_spur", "double_track_drive_side", "train_direction",
-  "bot_mode", "instant_mode",
+  "bot_mode", "instant_mode", "landfill_instant_mode", "landfill_bot_mode",
 }
 
 -- Multi-tick cases: { name, steps, next_tick }.
