@@ -1,4 +1,11 @@
 ---------------------------------------------------------------------------------------------------
+Version: 0.4.2
+Date: 2026-10-28
+  Bugfixes:
+    - Do not plan signals on spots taken by belts, inserters, poles, train stops or other entities; robots could never build them.
+    - Where a selection edge has no free signal spot (for example along a row of train stops), move its signal to the nearest free spot inside the selection instead of leaving the edge open.
+    - Do not plan a signal across a joint from one that already guards the same direction, such as where a selection edge cuts right next to an existing signal; it would be attached to nothing.
+---------------------------------------------------------------------------------------------------
 Version: 0.4.1
 Date: 2026-10-28
   Bugfixes:

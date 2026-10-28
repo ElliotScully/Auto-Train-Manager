@@ -102,13 +102,18 @@ local function check(cond, msg)
   if not cond then error(msg, 2) end
 end
 
--- Every planned placement must be buildable.
+-- Every planned placement must be buildable and attach to a rail.
 local function check_buildable(surface, p)
   for _, e in ipairs(p.removals) do e.destroy() end
+  local built = {}
   for _, pl in ipairs(p.placements) do
     local name = pl.kind == "chain" and "rail-chain-signal" or "rail-signal"
     local ok = surface.create_entity{ name = name, position = pl.position, direction = pl.direction, rail_layer = pl.rail_layer, force = force }
     check(ok, "placement not buildable at " .. serpent.line(pl.position))
+    built[#built + 1] = ok
+  end
+  for _, e in ipairs(built) do
+    check(#e.get_connected_rails() > 0, "placement attached to no rail at " .. serpent.line(e.position))
   end
 end
 
@@ -349,6 +354,69 @@ cases.edge_signals_replaced = function()
   end
   check_buildable(s, p)
   check(outside.valid, "signal outside the selection destroyed")
+end
+
+-- A signal just outside the selection, on the rail across the joint where
+-- the track leaves it, already closes the selection off: the engine takes
+-- one signal per joint there, so a new one beside it would guard nothing.
+cases.edge_beside_outside_signal = function()
+  local s = new_surface("edge-beside")
+  local rails = line(s, 1, 0, 100)
+  local leaving = rails[75].get_rail_end(FRONT).out_signal_location -- y=-149.5, inside
+  local across = rails[76].get_rail_end(BACK).in_signal_location    -- y=-150.5, outside
+  check(across.direction == leaving.direction, "test layout: signal across the joint faces another way")
+  local outside = signal_at(s, across)
+  signal_at(s, rails[50].get_rail_end(FRONT).out_signal_location) -- gives the track its direction
+  local p = plan(s, area(-5, -150, 5, -50))
+  check(count(p.placements, function(pl) return pl.position.y < -148 end) == 0,
+    "new signal beside the one across the joint")
+  check(count(p.removals, function(r) return r == outside end) == 0, "signal outside the selection removed")
+  check_buildable(s, p)
+end
+
+-- An edge spot taken by another entity (a pole where track leaves, one on
+-- the outside rail's spot where it enters): the edge still gets a signal,
+-- on the inside rail's spot at the joint or a joint further in.
+cases.occupied_edge_spots = function()
+  local s = new_surface("occupied-edge")
+  local rails = line(s, 1, 0, 100)
+  signal_at(s, rails[50].get_rail_end(FRONT).out_signal_location) -- gives the track its direction
+  local leaving = rails[75].get_rail_end(FRONT).out_signal_location -- y=-149.5
+  local entering = rails[25].get_rail_end(FRONT).out_signal_location -- y=-49.5, outside
+  create(s, { name = "small-electric-pole", position = leaving.position })
+  create(s, { name = "small-electric-pole", position = entering.position })
+  local p = plan(s, area(-5, -150, 5, -50))
+  local function edge_between(y0, y1)
+    return count(p.placements, function(pl)
+      return pl.role == "boundary" and pl.position.y > y0 and pl.position.y < y1
+    end)
+  end
+  check(edge_between(-148, -130) == 1, "no edge signal moved inward where track leaves")
+  check(edge_between(-52, -50) == 1, "no edge signal on the inside rail where track enters")
+  check_buildable(s, p)
+end
+
+-- Signal spots taken by other entities (belts, inserters, poles...) are
+-- not used: bots could never build a signal there.
+cases.occupied_signal_spots = function()
+  local s = new_surface("occupied")
+  local rails = line(s, 1, 0, 80)
+  signal_at(s, rails[1].get_rail_end(FRONT).out_signal_location, "rail-chain-signal")
+  bypass(s, rails[20].get_rail_end(FRONT), 20)
+  local a = area(-10, -170, 20, 5)
+  local first = plan(s, a)
+  local blockers = { "transport-belt", "underground-belt", "inserter", "small-electric-pole" }
+  local taken = {}
+  for i, pl in ipairs(first.placements) do
+    create(s, { name = blockers[i % #blockers + 1], position = pl.position })
+    taken[string.format("%g,%g", pl.position.x, pl.position.y)] = true
+  end
+  local p = plan(s, a)
+  check(#p.placements > 0, "no placements left")
+  for _, pl in ipairs(p.placements) do
+    check(not taken[string.format("%g,%g", pl.position.x, pl.position.y)],
+      "placement on an occupied spot at " .. serpent.line(pl.position))
+  end
 end
 
 cases.elevated_line = function()
@@ -633,7 +701,7 @@ end
 
 local CASE_ORDER = {
   "straight_line", "existing_signals_kept", "fork_merge", "crossing", "t_junction_crossing_curves", "station_stacker", "station_siding_in_zone",
-  "two_way_skipped", "edge_signals_replaced", "elevated_line",
+  "two_way_skipped", "edge_signals_replaced", "edge_beside_outside_signal", "occupied_edge_spots", "occupied_signal_spots", "elevated_line",
   "two_way_spur", "double_track_drive_side", "train_direction",
   "bot_mode", "instant_mode", "landfill_instant_mode", "landfill_bot_mode",
 }

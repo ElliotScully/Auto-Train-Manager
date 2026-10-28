@@ -166,6 +166,57 @@ function M.location_key(loc)
   return xyd_key(loc.position, loc.direction) .. "," .. loc.rail_layer
 end
 
+-- Where a signal at `loc` sits, out of `rails`: one slot per rail end that
+-- has `loc` as a signal location, as { rail = unit number, joint = key of
+-- the end's location, across = unit numbers of the rails past that joint,
+-- main = true unless it is an alternative location }.
+function M.signal_slots(rails, loc)
+  local key, slots = M.location_key(loc), {}
+  for _, rail in ipairs(rails) do
+    for _, rail_end in ipairs(M.ENDS) do
+      local re = rail.get_rail_end(rail_end)
+      for k, l in ipairs({ re.out_signal_location, re.in_signal_location,
+          re.alternative_out_signal_location or false, re.alternative_in_signal_location or false }) do
+        if l and M.location_key(l) == key then
+          local across = {}
+          for _, nb in ipairs(end_info(rail, rail_end, {}).neighbours) do across[#across + 1] = nb.rail.unit_number end
+          slots[#slots + 1] = { rail = rail.unit_number, across = across, main = k <= 2, joint = M.location_key({
+            position = re.location.position, direction = 0, rail_layer = re.location.rail_layer }) }
+          break
+        end
+      end
+    end
+  end
+  return slots
+end
+
+-- Signal slots taken, per direction. Measured on a real save, placing a
+-- second signal facing the same way: at a joint the engine attaches one
+-- per rail end and none on the far side of the joint from one it has there
+-- (forks and merges too), and one per rail on its main (not alternative)
+-- locations; every such second signal stayed detached. A main and an
+-- alternative location at the two ends of one rail both attach.
+function M.new_slot_set()
+  return {}
+end
+
+function M.hold_slots(set, slots, direction)
+  for _, s in ipairs(slots) do
+    set[s.rail .. "@" .. s.joint .. "/" .. direction] = true
+    for _, unit in ipairs(s.across) do set[unit .. "@" .. s.joint .. "/" .. direction] = true end
+    if s.main then set[s.rail .. "/" .. direction] = true end
+  end
+end
+
+function M.slots_taken(set, slots, direction)
+  for _, s in ipairs(slots) do
+    if set[s.rail .. "@" .. s.joint .. "/" .. direction] or (s.main and set[s.rail .. "/" .. direction]) then
+      return true
+    end
+  end
+  return false
+end
+
 -- Index of existing signals and signal ghosts around `area`: plain data
 -- (it is kept in storage while a plan is computed over several ticks).
 -- Look up with M.signals_at(index, location).

@@ -251,23 +251,30 @@ local function on_other_track(surface, loc, joint, shape_of)
   return false
 end
 
--- True when the only things on a signal spot (besides rails) are signals
--- or signal ghosts. Old signals there, facing another way, block
--- can_place_entity, but every signal in the selection is removed (and a
--- placement on one that stays is dropped later), so the spot is free.
-local SIGNAL_TYPE_SET = { ["rail-signal"] = true, ["rail-chain-signal"] = true }
-local function only_signals_at(surface, position)
-  local found = false
+-- True when an entity (or the ghost of one) on a ground signal spot would
+-- keep the signal from being built: a belt, inserter, pole, train stop,
+-- tree... can_place_entity cannot tell: its ghost checks pass over other
+-- entities, and its other checks also refuse water, which the executor
+-- covers. Rails and signals do not count: the engine places signals beside
+-- rails, and every signal in the selection is removed (a placement on one
+-- that stays is dropped later). Nor does anything marked for deconstruction.
+local IGNORED_TYPES = {}
+for _, t in ipairs(rail_graph.RAIL_TYPES) do IGNORED_TYPES[t] = true end
+for _, t in ipairs(rail_graph.SIGNAL_TYPES) do IGNORED_TYPES[t] = true end
+local function entity_in_the_way(surface, position)
+  local signal = prototypes.entity["rail-signal"]
+  local layers, box = signal.collision_mask.layers, signal.collision_box
   for _, e in ipairs(surface.find_entities_filtered { area = {
-      { position.x - 0.45, position.y - 0.45 }, { position.x + 0.45, position.y + 0.45 } } }) do
-    local t = e.type == "entity-ghost" and e.ghost_type or e.type
-    if SIGNAL_TYPE_SET[t] then
-      found = true
-    elseif not t:find("rail") then
-      return false
+      { position.x + box.left_top.x, position.y + box.left_top.y },
+      { position.x + box.right_bottom.x, position.y + box.right_bottom.y } } }) do
+    local prototype = e.type == "entity-ghost" and e.ghost_prototype or e.prototype
+    if not IGNORED_TYPES[prototype.type] and not e.to_be_deconstructed() then
+      for layer in pairs(prototype.collision_mask.layers) do
+        if layers[layer] then return true end
+      end
     end
   end
-  return found
+  return false
 end
 
 -- End locations and polyline of a rail, cached in the job.
@@ -305,12 +312,12 @@ end
 -- The first usable spot of `spots` for a signal at `joint`, or false. The
 -- joint must not lie under another rail; a spot must be clear of other
 -- tracks and of other entities (a signal already there proves the spot;
--- can_place_entity has no rail layer, so elevated spots skip that check).
+-- ground entities do not block elevated spots).
 -- A spot that already holds a signal goes first: keeping it is fewer changes.
 -- Each spot carries `owner`, the rail a signal there attaches to; the result
 -- is a copy of the location with it.
 local function usable_spot(job, joint, spots)
-  local surface, force = game.get_surface(job.surface_index), game.forces[job.force_name]
+  local surface = game.get_surface(job.surface_index)
   local function shape(rail) return shape_of(job, rail) end
   if joint_covered(surface, joint, shape) then return false end
   -- A signal attached there proves the spot; a detached one proves nothing.
@@ -329,12 +336,7 @@ local function usable_spot(job, joint, spots)
   end
   for _, loc in ipairs(ordered) do
     if not on_other_track(surface, loc, joint, shape)
-      and (loc.rail_layer ~= 0 or proven(loc)
-        or surface.can_place_entity {
-          name = "rail-signal", position = loc.position, direction = loc.direction,
-          force = force, build_check_type = defines.build_check_type.script_ghost,
-        }
-        or only_signals_at(surface, loc.position)) then
+      and (loc.rail_layer ~= 0 or proven(loc) or not entity_in_the_way(surface, loc.position)) then
       return { position = loc.position, direction = loc.direction, rail_layer = loc.rail_layer, owner = loc.owner }
     end
   end
@@ -389,6 +391,33 @@ local function entry_spot_for(job, info)
     job.spot_cache[key] = cached
   end
   return cached or nil
+end
+
+-- Where a selection-edge signal goes when the edge joint cannot take one
+-- (a train stop or inserter on every spot): the nearest usable joint along
+-- plain track into the selection, walking back from rail `i` where track
+-- leaves it (forward = false) or on from rail `i` where it enters. Stops at
+-- junctions and forks, and after EDGE_WALK_RAILS rails. Returns the spot
+-- and the joint it guards, or nil.
+local EDGE_WALK_RAILS = 8
+local function inward_edge_spot(job, i, forward)
+  local graph, toward, processed, cluster_of = job.graph, job.toward, job.processed, job.cluster_of
+  for _ = 1, EDGE_WALK_RAILS do
+    local here = graph.ends[i][forward and toward[i] or rail_graph.other_end(toward[i])]
+    local nb = #here.neighbours == 1 and here.neighbours[1]
+    local j = nb and nb.index
+    if not (j and processed[j]) or cluster_of[i] or cluster_of[j]
+      or #graph.ends[j][nb.rail_end].neighbours ~= 1
+      or (toward[j] == nb.rail_end) == forward then
+      return nil
+    end
+    -- The signal guards trains leaving the upstream rail through this joint.
+    local guard = forward and here or graph.ends[j][nb.rail_end]
+    local loc = spot_for(job, guard)
+    if loc then return loc, guard.location end
+    i = j
+  end
+  return nil
 end
 
 -- A junction whose entry or exit joint cannot hold a signal takes in the
@@ -1142,8 +1171,9 @@ STAGES[#STAGES + 1] = { name = "placements", run = function(job)
         if nb.index and not processed[nb.index] then leaves_selection = false end
       end
       if leaves_selection and not is_interior(info, processed) then
-        local loc = spot(info)
-        if loc then add_placement(placements, "chain", loc, "boundary", info.location) end
+        local loc, joint = spot(info), info.location
+        if not loc then loc, joint = inward_edge_spot(job, i, false) end
+        if loc then add_placement(placements, "chain", loc, "boundary", joint) end
       end
       local back = graph.ends[i][rail_graph.other_end(toward[i])]
       for _, nb in ipairs(back.neighbours) do
@@ -1151,8 +1181,10 @@ STAGES[#STAGES + 1] = { name = "placements", run = function(job)
           local re = nb.rail.get_rail_end(nb.rail_end)
           local outside = { location = re.location, out_loc = re.out_signal_location,
             alt_out_loc = re.alternative_out_signal_location }
-          local loc = spot(outside)
-          if loc then add_placement(placements, cluster_of[i] and "chain" or "rail", loc, "boundary", re.location) end
+          local loc, joint = spot(outside), re.location
+          if not loc and #back.neighbours == 1 then loc = entry_spot_for(job, back) end
+          if not loc then loc, joint = inward_edge_spot(job, i, true) end
+          if loc then add_placement(placements, cluster_of[i] and "chain" or "rail", loc, "boundary", joint) end
         end
       end
     end
@@ -1195,6 +1227,10 @@ STAGES[#STAGES + 1] = { name = "blocks", run = function(job)
   job.placements.list = one_per_rail(list)
   return true
 end }
+
+-- Which of two new signals on one joint slot stays: junction signals
+-- first, then selection edges, then block splits on plain track.
+local SLOT_PRIORITY = { boundary = 2, mainline = 3, loop = 3 }
 
 STAGES[#STAGES + 1] = { name = "removals", run = function(job, surface, force)
   local rails, processed, area = job.rails, job.processed, job.area
@@ -1254,6 +1290,15 @@ STAGES[#STAGES + 1] = { name = "removals", run = function(job, surface, force)
   -- another spot of that rail, would guard nothing (a selection edge cut
   -- right beside an existing signal).
   local held = {}
+  -- Joint slots (see rail_graph.hold_slots) of the signals that stay, those
+  -- kept, then new placements by role: a new signal on a taken slot, as where
+  -- a selection edge cuts right across the joint from an existing signal,
+  -- would be built but attached to nothing.
+  local taken = rail_graph.new_slot_set()
+  local function slots_of(p)
+    local near = surface.find_entities_filtered { position = p.position, radius = 4, type = rail_graph.RAIL_TYPES }
+    return rail_graph.signal_slots(near, p)
+  end
   for _, list in pairs(job.signals.by_key) do
     for _, sg in ipairs(list) do
       local e = sg.entity
@@ -1262,10 +1307,12 @@ STAGES[#STAGES + 1] = { name = "removals", run = function(job, surface, force)
           local i = job.graph.index_of[r.unit_number]
           if i then held[i .. "/" .. e.direction] = true end
         end
+        local loc = { position = e.position, direction = e.direction, rail_layer = e.rail_layer }
+        rail_graph.hold_slots(taken, rail_graph.signal_slots(e.get_connected_rails(), loc), e.direction)
       end
     end
   end
-  local kept_candidate, final_placements, kept_placements = {}, {}, {}
+  local kept_candidate, new_placements, kept_placements = {}, {}, {}
   for _, p in ipairs(placements.list) do
     local n = candidate_by_key[p.kind .. "|" .. rail_graph.location_key(p)]
     -- A signal that stays (outside the selection, or on skipped track) on
@@ -1279,9 +1326,30 @@ STAGES[#STAGES + 1] = { name = "removals", run = function(job, surface, force)
     elseif n and not kept_candidate[n] then
       kept_candidate[n] = true
       kept_placements[#kept_placements + 1] = p
+      rail_graph.hold_slots(taken, slots_of(p), p.direction)
     elseif not (p.owner and held[p.owner .. "/" .. p.direction]) then
-      final_placements[#final_placements + 1] = p
+      new_placements[#new_placements + 1] = p
     end
+  end
+  local order = {}
+  for i = 1, #new_placements do order[i] = i end
+  table.sort(order, function(a, b)
+    local ra, rb = SLOT_PRIORITY[new_placements[a].role] or 1, SLOT_PRIORITY[new_placements[b].role] or 1
+    if ra ~= rb then return ra < rb end
+    return a < b
+  end)
+  local accepted = {}
+  for _, i in ipairs(order) do
+    local p = new_placements[i]
+    local slots = slots_of(p)
+    if not rail_graph.slots_taken(taken, slots, p.direction) then
+      accepted[i] = true
+      rail_graph.hold_slots(taken, slots, p.direction)
+    end
+  end
+  local final_placements = {}
+  for i, p in ipairs(new_placements) do
+    if accepted[i] then final_placements[#final_placements + 1] = p end
   end
   local removals = {}
   for n, c in ipairs(candidates) do
