@@ -247,6 +247,20 @@ local function splits_nothing(surface, e)
   return not merged, back
 end
 
+-- Instant builds place signals by script, which accepts some spots the
+-- engine refuses for construction robots (and players): the signal would
+-- stay a ghost forever. Asks the engine with the signal lifted; returns the
+-- answer and the rebuilt signal. can_place_entity takes no rail layer and
+-- checks the ground, so elevated signals are not checked.
+local function bots_can_build(surface, e)
+  if e.rail_layer ~= defines.rail_layer.ground then return true, e end
+  local spec = { name = e.name, position = e.position, direction = e.direction, rail_layer = e.rail_layer, force = e.force }
+  e.destroy()
+  local ok = surface.can_place_entity { name = spec.name, position = spec.position, direction = spec.direction,
+    force = spec.force, build_check_type = defines.build_check_type.ghost_revive }
+  return ok, surface.create_entity(spec)
+end
+
 -- Every consecutive pair of stations in every train schedule on the
 -- surface: "from" stop entities, "to" station name. Sorted for stable output.
 local function schedule_legs(surface)
@@ -416,7 +430,7 @@ local function check_built(surface, force, plan, toward)
     end
     local planned = {}
     for _, pl in ipairs(plan.placements) do planned[signal_key(pl.position, pl.rail_layer)] = pl end
-    local built, turned, detached, wrong_way, crowded, useless = 0, 0, 0, 0, 0, 0
+    local built, turned, detached, wrong_way, crowded, useless, unbuildable = 0, 0, 0, 0, 0, 0, 0
     local found = {}
     for _, e in ipairs(surface.find_entities_filtered{ area = scan, type = rail_graph.SIGNAL_TYPES, force = force }) do
       found[#found + 1] = { e = e, position = e.position, direction = e.direction, new = not before[e.unit_number] }
@@ -438,6 +452,12 @@ local function check_built(surface, force, plan, toward)
         if useless_here then
           useless = useless + 1
           out("violation splits_nothing", label, fmt(e.position))
+        end
+        local buildable
+        buildable, e = bots_can_build(surface, e)
+        if not buildable then
+          unbuildable = unbuildable + 1
+          out("violation unbuildable", label, fmt(e.position), "dir", e.direction)
         end
         local room = clearance(surface, pl)
         if room < 1.45 then
@@ -518,7 +538,7 @@ local function check_built(surface, force, plan, toward)
     out("routes", #legs, "reachable_before", reachable, "lost", lost)
     out("built", built, "of", #plan.placements, "place_failed", failed, "turned", turned,
       "detached", detached, "wrong_way", wrong_way, "on_other_track", crowded,
-      "splits_nothing", useless)
+      "splits_nothing", useless, "unbuildable", unbuildable)
   end
 end
 

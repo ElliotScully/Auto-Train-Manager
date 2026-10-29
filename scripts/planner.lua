@@ -277,6 +277,24 @@ local function entity_in_the_way(surface, position)
   return false
 end
 
+-- True when construction robots could never build a signal on the ground
+-- spot, though script placement (instant mode) may accept it: the foot of
+-- a rail ramp, or an alternative spot lying on its rail (see
+-- rail_graph.alternative_spots_usable, which also covers elevated spots:
+-- can_place_entity takes no rail layer). The ghost would stay forever.
+-- Spots on water (the executor covers it first) or holding a signal
+-- (removed first) are left to the other checks, as the engine refuses
+-- those too; ghosts do not count.
+local function robots_refuse(surface, force_name, loc)
+  if loc.rail_layer ~= defines.rail_layer.ground then return false end
+  if surface.get_tile(loc.position).collides_with("water_tile") then return false end
+  if surface.count_entities_filtered { position = loc.position, radius = 0.5, type = rail_graph.SIGNAL_TYPES } > 0 then
+    return false
+  end
+  return not surface.can_place_entity { name = "rail-signal", position = loc.position,
+    direction = loc.direction, force = force_name, build_check_type = defines.build_check_type.ghost_revive }
+end
+
 -- End locations and polyline of a rail, cached in the job.
 local function shape_of(job, rail)
   local entry = job.spot_shapes[rail.unit_number]
@@ -311,8 +329,9 @@ end
 
 -- The first usable spot of `spots` for a signal at `joint`, or false. The
 -- joint must not lie under another rail; a spot must be clear of other
--- tracks and of other entities (a signal already there proves the spot;
--- ground entities do not block elevated spots).
+-- tracks and of other entities, and robots must be able to build there (a
+-- signal already there proves the spot; ground entities do not block
+-- elevated spots).
 -- A spot that already holds a signal goes first: keeping it is fewer changes.
 -- Each spot carries `owner`, the rail a signal there attaches to; the result
 -- is a copy of the location with it.
@@ -336,7 +355,8 @@ local function usable_spot(job, joint, spots)
   end
   for _, loc in ipairs(ordered) do
     if not on_other_track(surface, loc, joint, shape)
-      and (loc.rail_layer ~= 0 or proven(loc) or not entity_in_the_way(surface, loc.position)) then
+      and (proven(loc) or (not robots_refuse(surface, job.force_name, loc)
+        and (loc.rail_layer ~= 0 or not entity_in_the_way(surface, loc.position)))) then
       return { position = loc.position, direction = loc.direction, rail_layer = loc.rail_layer, owner = loc.owner }
     end
   end
@@ -345,7 +365,7 @@ end
 
 -- Where a signal guarding trains leaving through a rail end goes, or nil
 -- when the joint cannot take one: the end's main spot, else its
--- alternative. Results are cached in the job.
+-- alternative where robots can build it. Results are cached in the job.
 -- Where the track goes on as one rail, that rail's entry spots guard the
 -- same trains: on a curve leaving a crossing they can be the only spots
 -- clear of the track just crossed. Such a spot can also be a spot of
@@ -359,12 +379,12 @@ local function spot_for(job, info)
       return { position = loc.position, direction = loc.direction, rail_layer = loc.rail_layer, owner = owner }
     end
     local spots = { owned(info.out_loc, info.index) }
-    if info.alt_out_loc then spots[#spots + 1] = owned(info.alt_out_loc, info.index) end
+    if info.alt_out_loc and info.alt_usable then spots[#spots + 1] = owned(info.alt_out_loc, info.index) end
     local own = usable_spot(job, info.location, spots)
     local nb = info.neighbours and #info.neighbours == 1 and info.neighbours[1]
     local beyond = nb and nb.index and job.graph.ends[nb.index][nb.rail_end]
     if beyond and #beyond.neighbours == 1 then
-      for _, loc in ipairs({ beyond.in_loc, beyond.alt_in_loc or false }) do
+      for _, loc in ipairs({ beyond.in_loc, beyond.alt_usable and beyond.alt_in_loc or false }) do
         if loc and not spot_of_other_joint(surface, loc, info.location) then spots[#spots + 1] = owned(loc, nb.index) end
       end
     end
@@ -384,7 +404,7 @@ local function entry_spot_for(job, info)
   local cached = job.spot_cache[key]
   if cached == nil then
     local spots = { { position = info.in_loc.position, direction = info.in_loc.direction, rail_layer = info.in_loc.rail_layer, owner = info.index } }
-    if info.alt_in_loc then
+    if info.alt_in_loc and info.alt_usable then
       spots[2] = { position = info.alt_in_loc.position, direction = info.alt_in_loc.direction, rail_layer = info.alt_in_loc.rail_layer, owner = info.index }
     end
     cached = usable_spot(job, info.location, spots)
@@ -1180,7 +1200,8 @@ STAGES[#STAGES + 1] = { name = "placements", run = function(job)
         if not nb.index then -- skipped track inside the selection keeps its own signals
           local re = nb.rail.get_rail_end(nb.rail_end)
           local outside = { location = re.location, out_loc = re.out_signal_location,
-            alt_out_loc = re.alternative_out_signal_location }
+            alt_out_loc = re.alternative_out_signal_location,
+            alt_usable = rail_graph.alternative_spots_usable(nb.rail) }
           local loc, joint = spot(outside), re.location
           if not loc and #back.neighbours == 1 then loc = entry_spot_for(job, back) end
           if not loc then loc, joint = inward_edge_spot(job, i, true) end

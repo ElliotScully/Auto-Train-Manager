@@ -102,10 +102,17 @@ local function check(cond, msg)
   if not cond then error(msg, 2) end
 end
 
--- Every planned placement must be buildable and attach to a rail.
+-- Every planned placement must be buildable by robots (script placement
+-- accepts spots they are refused) and attach to a rail.
 local function check_buildable(surface, p)
   for _, e in ipairs(p.removals) do e.destroy() end
   local built = {}
+  for _, pl in ipairs(p.placements) do
+    local name = pl.kind == "chain" and "rail-chain-signal" or "rail-signal"
+    check(pl.rail_layer ~= defines.rail_layer.ground or surface.can_place_entity { name = name, position = pl.position,
+      direction = pl.direction, force = force, build_check_type = defines.build_check_type.ghost_revive },
+      "robots cannot build placement at " .. serpent.line(pl.position))
+  end
   for _, pl in ipairs(p.placements) do
     local name = pl.kind == "chain" and "rail-chain-signal" or "rail-signal"
     local ok = surface.create_entity{ name = name, position = pl.position, direction = pl.direction, rail_layer = pl.rail_layer, force = force }
@@ -272,6 +279,26 @@ cases.t_junction_crossing_curves = function()
   check_buildable(s, p)
 end
 
+-- A south-bound station siding that ends in a crossover (curve, half
+-- diagonal, curve) onto the main line, with its stop right before the
+-- crossover, as on the user's save. The siding's own spots are taken by the
+-- stop, and the half diagonal's alternative spots are listed by the rail API
+-- but robots never build there.
+cases.siding_crossover = function()
+  local s = new_surface("crossover")
+  local main = line(s, 1, 0, 60)
+  signal_at(s, end_toward(main[60], 0, 1).out_signal_location)
+  local e = extend_all(s, main[20].get_rail_end(FRONT), { 1, 0, -1 })
+  check(e.location.position.x == 5, "crossover should end beside the main line, ends at " .. serpent.line(e.location.position))
+  local top
+  for _ = 1, 15 do e, top = extend(s, e, 0) end
+  signal_at(s, end_toward(top, 0, 1).out_signal_location)
+  create(s, { name = "train-stop", position = { 3, top.position.y + 27 }, direction = defines.direction.south })
+  local p = remote.call("auto-train-manager", "plan", s.index, force.name, area(-10, -125, 15, 5), L, { zone_gap = 8 })
+  check(#p.placements > 0, "nothing planned")
+  check_buildable(s, p)
+end
+
 cases.station_stacker = function()
   local s = new_surface("stacker")
   local rails = line(s, 1, 0, 90)
@@ -428,6 +455,22 @@ cases.elevated_line = function()
   check(count(p.placements, function(pl) return pl.rail_layer == defines.rail_layer.elevated end) == #p.placements,
     "elevated placements must be on the elevated layer")
   check_spacing(p.placements, "elevated")
+  check_buildable(s, p)
+end
+
+-- Ground line up a ramp onto an elevated line, with a station right before
+-- the ramp taking the last ground rail's spots, as on the user's save. The
+-- spots at the foot of the ramp are listed by the rail API, but robots never
+-- build there.
+cases.ramp_line = function()
+  local s = new_surface("ramp")
+  local ground = line(s, 1, 0, 30)
+  signal_at(s, ground[1].get_rail_end(FRONT).out_signal_location)
+  create(s, { name = "train-stop", position = { 3, -59 }, direction = NORTH })
+  create(s, { name = "rail-ramp", position = { 1, -68 }, direction = NORTH })
+  line(s, 1, -76, 30, "elevated-straight-rail")
+  local p = plan(s, area(-5, -140, 5, 5))
+  check(#p.placements > 0, "nothing planned")
   check_buildable(s, p)
 end
 
@@ -729,8 +772,8 @@ cases.landfill_bot_mode = function()
 end
 
 local CASE_ORDER = {
-  "straight_line", "existing_signals_kept", "fork_merge", "crossing", "t_junction_crossing_curves", "station_stacker", "station_siding_in_zone",
-  "two_way_skipped", "edge_signals_replaced", "edge_beside_outside_signal", "occupied_edge_spots", "occupied_signal_spots", "elevated_line",
+  "straight_line", "existing_signals_kept", "fork_merge", "crossing", "t_junction_crossing_curves", "siding_crossover", "station_stacker", "station_siding_in_zone",
+  "two_way_skipped", "edge_signals_replaced", "edge_beside_outside_signal", "occupied_edge_spots", "occupied_signal_spots", "elevated_line", "ramp_line",
   "two_way_spur", "double_track_drive_side", "train_direction",
   "bot_mode", "unpause_trains", "instant_mode", "landfill_instant_mode", "landfill_bot_mode",
 }

@@ -1,4 +1,9 @@
 ---------------------------------------------------------------------------------------------------
+Version: 0.5.1
+Date: 2026-10-28
+  Bugfixes:
+    - Do not plan signals on spots construction robots can never build: the inner signal spots of diagonal and curved rails (such as on a crossover from a station siding), and the foot of a rail ramp. Their ghosts stayed unbuilt and the trains stayed paused until the build timed out.
+---------------------------------------------------------------------------------------------------
 Version: 0.5.0
 Date: 2026-10-28
   Features:
