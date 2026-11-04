@@ -1,4 +1,9 @@
 ---------------------------------------------------------------------------------------------------
+Version: 0.6.0
+Date: 2026-11-04
+  Bugfixes:
+    - Do not plan signals on the top end of a rail ramp, where it meets elevated track. Construction robots never build there (instant build did), so the ghost stayed unbuilt and trains stayed paused. The signal now goes on the elevated rail next to the ramp.
+---------------------------------------------------------------------------------------------------
 Version: 0.5.1
 Date: 2026-10-28
   Bugfixes:

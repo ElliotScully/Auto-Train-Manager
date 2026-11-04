@@ -585,6 +585,51 @@ local function execute(p, opts)
   return remote.call("auto-train-manager", "execute", nil, p, opts)
 end
 
+-- A test roboport (tests/atm-test/data.lua) at `position` with fast robots
+-- and every item a plan may need, so real construction robots build it.
+local function robot_network(surface, position)
+  local port = create(surface, { name = "atm-test-roboport", position = position })
+  port.get_inventory(defines.inventory.roboport_robot).insert { name = "atm-test-robot", count = 50 }
+  local chest = create(surface, { name = "storage-chest", position = { position.x + 3, position.y } })
+  for _, name in ipairs({ "rail-signal", "rail-chain-signal", "landfill" }) do chest.insert { name = name, count = 200 } end
+  return port
+end
+
+-- Steps for a case: after `delay` ticks every placement must have been built
+-- by the robots (no ghost left) and attach to a rail.
+local function robots_built(surface, p, delay)
+  return { delay = delay, fn = function()
+    for _, g in ipairs(surface.find_entities_filtered { type = "entity-ghost" }) do
+      error("robots left a ghost: " .. g.ghost_name .. " at " .. serpent.line(g.position))
+    end
+    for _, pl in ipairs(p.placements) do
+      local e = real_signal_at(surface, pl)
+      check(e, "no signal built at " .. serpent.line(pl.position))
+      check(#e.get_connected_rails() > 0, "built signal attached to no rail at " .. serpent.line(pl.position))
+    end
+  end }
+end
+
+-- Ground line up a ramp, along elevated track and down a second ramp.
+-- Every signal spot on a rail ramp (both ends, either layer) is listed by
+-- the rail API and accepted by script placement, but construction robots
+-- never build there: the plan must use the neighbouring rails' spots.
+cases.ramps_built_by_robots = function()
+  local s = new_surface("ramp-robots")
+  local ground = line(s, 1, 0, 30)
+  signal_at(s, ground[1].get_rail_end(FRONT).out_signal_location)
+  create(s, { name = "rail-ramp", position = { 1, -68 }, direction = NORTH })
+  line(s, 1, -76, 30, "elevated-straight-rail")
+  create(s, { name = "rail-ramp", position = { 1, -144 }, direction = defines.direction.south })
+  line(s, 1, -152, 30)
+  local p = plan(s, area(-5, -214, 5, 5), 20)
+  check(count(p.placements, function(pl) return pl.rail_layer == defines.rail_layer.elevated end) > 0,
+    "nothing planned on the elevated track")
+  robot_network(s, { x = 12, y = -100 })
+  check(execute(p), "bot mode should return a job id")
+  return { robots_built(s, p, 900) }
+end
+
 -- Cases may return a list of { delay = ticks, fn = function } steps that run
 -- in order on later ticks (for anything that spans executor polling).
 
@@ -773,7 +818,7 @@ end
 
 local CASE_ORDER = {
   "straight_line", "existing_signals_kept", "fork_merge", "crossing", "t_junction_crossing_curves", "siding_crossover", "station_stacker", "station_siding_in_zone",
-  "two_way_skipped", "edge_signals_replaced", "edge_beside_outside_signal", "occupied_edge_spots", "occupied_signal_spots", "elevated_line", "ramp_line",
+  "two_way_skipped", "edge_signals_replaced", "edge_beside_outside_signal", "occupied_edge_spots", "occupied_signal_spots", "elevated_line", "ramp_line", "ramps_built_by_robots",
   "two_way_spur", "double_track_drive_side", "train_direction",
   "bot_mode", "unpause_trains", "instant_mode", "landfill_instant_mode", "landfill_bot_mode",
 }

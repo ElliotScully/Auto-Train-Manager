@@ -28,7 +28,7 @@ EOF
 run() { "$FACTORIO" -c "$TMP/config.ini" --mod-directory "$TMP/mods" "$@"; }
 
 run --create "$TMP/t.zip" > "$TMP/create.log" 2>&1 || { cat "$TMP/create.log"; exit 1; }
-run --benchmark "$TMP/t.zip" --benchmark-ticks 600 --disable-audio > "$TMP/bench.log" 2>&1 || true
+run --benchmark "$TMP/t.zip" --benchmark-ticks 1300 --disable-audio > "$TMP/bench.log" 2>&1 || true
 
 grep -E 'ATM-TEST|Error|error' "$TMP/bench.log" || true
 

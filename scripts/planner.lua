@@ -278,10 +278,10 @@ local function entity_in_the_way(surface, position)
 end
 
 -- True when construction robots could never build a signal on the ground
--- spot, though script placement (instant mode) may accept it: the foot of
--- a rail ramp, or an alternative spot lying on its rail (see
--- rail_graph.alternative_spots_usable, which also covers elevated spots:
--- can_place_entity takes no rail layer). The ghost would stay forever.
+-- spot, though script placement (instant mode) may accept it. The ghost
+-- would stay forever. can_place_entity takes no rail layer, so it only
+-- checks ground spots: the measured rules in rail_graph
+-- (alternative_spots_usable, spots_usable) cover both layers.
 -- Spots on water (the executor covers it first) or holding a signal
 -- (removed first) are left to the other checks, as the engine refuses
 -- those too; ghosts do not count.
@@ -378,13 +378,14 @@ local function spot_for(job, info)
     local function owned(loc, owner)
       return { position = loc.position, direction = loc.direction, rail_layer = loc.rail_layer, owner = owner }
     end
-    local spots = { owned(info.out_loc, info.index) }
+    local spots = {}
+    if info.usable then spots[1] = owned(info.out_loc, info.index) end
     if info.alt_out_loc and info.alt_usable then spots[#spots + 1] = owned(info.alt_out_loc, info.index) end
     local own = usable_spot(job, info.location, spots)
     local nb = info.neighbours and #info.neighbours == 1 and info.neighbours[1]
     local beyond = nb and nb.index and job.graph.ends[nb.index][nb.rail_end]
     if beyond and #beyond.neighbours == 1 then
-      for _, loc in ipairs({ beyond.in_loc, beyond.alt_usable and beyond.alt_in_loc or false }) do
+      for _, loc in ipairs({ beyond.usable and beyond.in_loc, beyond.alt_usable and beyond.alt_in_loc or false }) do
         if loc and not spot_of_other_joint(surface, loc, info.location) then spots[#spots + 1] = owned(loc, nb.index) end
       end
     end
@@ -403,9 +404,12 @@ local function entry_spot_for(job, info)
   local key = "in:" .. rail_graph.location_key(info.in_loc)
   local cached = job.spot_cache[key]
   if cached == nil then
-    local spots = { { position = info.in_loc.position, direction = info.in_loc.direction, rail_layer = info.in_loc.rail_layer, owner = info.index } }
+    local spots = {}
+    if info.usable then
+      spots[1] = { position = info.in_loc.position, direction = info.in_loc.direction, rail_layer = info.in_loc.rail_layer, owner = info.index }
+    end
     if info.alt_in_loc and info.alt_usable then
-      spots[2] = { position = info.alt_in_loc.position, direction = info.alt_in_loc.direction, rail_layer = info.alt_in_loc.rail_layer, owner = info.index }
+      spots[#spots + 1] = { position = info.alt_in_loc.position, direction = info.alt_in_loc.direction, rail_layer = info.alt_in_loc.rail_layer, owner = info.index }
     end
     cached = usable_spot(job, info.location, spots)
     job.spot_cache[key] = cached
@@ -1201,6 +1205,7 @@ STAGES[#STAGES + 1] = { name = "placements", run = function(job)
           local re = nb.rail.get_rail_end(nb.rail_end)
           local outside = { location = re.location, out_loc = re.out_signal_location,
             alt_out_loc = re.alternative_out_signal_location,
+            usable = rail_graph.spots_usable(nb.rail),
             alt_usable = rail_graph.alternative_spots_usable(nb.rail) }
           local loc, joint = spot(outside), re.location
           if not loc and #back.neighbours == 1 then loc = entry_spot_for(job, back) end

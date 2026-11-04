@@ -20,19 +20,28 @@ M.RAIL_TYPES = {
 }
 M.SIGNAL_TYPES = { "rail-signal", "rail-chain-signal" }
 
--- Rails whose alternative signal locations lie on the rail itself.
--- Construction robots and players are refused there (checked with robots on
--- lone ground rails of both shapes and an elevated curved-a), though script
--- placement accepts some, so a signal planned there stays a ghost forever.
--- Curved-b ones are fine.
+-- Signal locations construction robots (and players) are refused at, though
+-- script placement accepts them, so a signal planned there stays a ghost
+-- forever. Measured with robots on a ghost at every location of every rail
+-- type in all 16 directions, ground and elevated (2.1.23):
+--  * the alternative locations of half diagonals and curved-a rails;
+--  * every location of a rail ramp, at both ends: the neighbouring rail's
+--    locations at the same joint are fine.
+-- All other locations are fine.
 local NO_ALTERNATIVE_SPOTS = {
   ["half-diagonal-rail"] = true, ["curved-rail-a"] = true,
   ["elevated-half-diagonal-rail"] = true, ["elevated-curved-rail-a"] = true,
 }
+local NO_SPOTS = { ["rail-ramp"] = true }
 
 -- Whether signals may be planned on the rail's alternative locations.
 function M.alternative_spots_usable(rail)
-  return not NO_ALTERNATIVE_SPOTS[rail.type]
+  return not (NO_ALTERNATIVE_SPOTS[rail.type] or NO_SPOTS[rail.type])
+end
+
+-- Whether signals may be planned on any of the rail's own locations.
+function M.spots_usable(rail)
+  return not NO_SPOTS[rail.type]
 end
 
 local FRONT = defines.rail_direction.front
@@ -127,6 +136,7 @@ local function end_info(rail, rail_end, index_of)
     in_loc = re.in_signal_location,
     alt_out_loc = re.alternative_out_signal_location,
     alt_in_loc = re.alternative_in_signal_location,
+    usable = M.spots_usable(rail),
     alt_usable = M.alternative_spots_usable(rail),
     neighbours = {},
   }
@@ -144,7 +154,7 @@ local function end_info(rail, rail_end, index_of)
   return info
 end
 
--- graph.ends[i][end] = { index = i, location, out_loc, in_loc, alt_out_loc, alt_in_loc, alt_usable,
+-- graph.ends[i][end] = { index = i, location, out_loc, in_loc, alt_out_loc, alt_in_loc, usable, alt_usable,
 --                        neighbours = { {rail, index|nil, rail_end}, ... } }
 -- Built in two parts so a plan can spread the work over ticks:
 -- M.new_graph, then M.build_ends(graph, i) for every rail.
