@@ -35,7 +35,7 @@ Alt-drag with the planner clears the preview.
 - Check the preview before confirming, especially the warnings: track of unknown direction is skipped.
 - Old rails from saves started before Factorio 2.0 (legacy rails) work, but diagonal legacy junctions can be misread.
 - Works with elevated rails.
-- Works with Cargo Ships: waterways get buoys and chain buoys by the same rules, ports count as stations, ships set the block length, no landfill goes near a waterway, and bridges are left as Cargo Ships builds them.
+- Minimal Cargo Ships support: waterways get buoys and chain buoys by the same rules, ports count as stations, ships set the block length, no landfill goes near a waterway, and bridges are left as Cargo Ships builds them. Tested on test maps only, not yet on a real Cargo Ships save.
 
 ## Testing
 

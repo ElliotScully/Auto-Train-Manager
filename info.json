@@ -5,5 +5,5 @@
   "author": "ScytheEden",
   "factorio_version": "2.1",
   "dependencies": ["base >= 2.1", "? elevated-rails", "? cargo-ships"],
-  "description": "Drag over your rails and get a complete signal layout: chain signals into junctions, rail signals out, blocks sized to your trains, two-way track handled. Preview, confirm, built by bots or instantly. Undo and multiplayer supported."
+  "description": "Drag over your rails and get a complete signal layout: chain signals into junctions, rail signals out, blocks sized to your trains, two-way track handled. Preview, confirm, built by bots or instantly. Undo and multiplayer supported. Minimal Cargo Ships support."
 }
