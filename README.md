@@ -9,6 +9,8 @@ Drag over your rail network and get a complete signal layout. The mod works out 
 3. Check the preview: green circles are rail signals, blue are chain signals, red crosses are signals that will be removed. Warnings list anything it could not handle.
 4. Press **Confirm**. Construction robots build the change, and **Ctrl + Z** undoes it. Admins can tick **Build instantly** to swap the signals at once.
 
+Where something already stands on every spot a signal could go at a joint, the plan window lets you choose: **Move the signal** to the next free joint (the default), **Ask me** for each taken spot, or **Demolish what's in the way**. Free spots are always used first, and only your own buildings, ghosts, trees and rocks are ever demolished.
+
 Alt-drag with the planner clears the preview.
 
 ## What it does

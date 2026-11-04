@@ -105,7 +105,75 @@ local function count_kinds(placements)
   return rail, chain
 end
 
-local function open_gui(player, plan, length_info, truncated)
+-- What to do where every signal spot of a joint is taken by other entities.
+M.TAKEN_POLICIES = { "move", "ask", "demolish" }
+
+local function policy_index(policy)
+  for i, p in ipairs(M.TAKEN_POLICIES) do if p == policy then return i end end
+  return 1
+end
+
+local function blocker_names(conflict)
+  local names = {}
+  for _, e in ipairs(conflict.blockers) do
+    if e.valid then
+      names[#names + 1] = e.type == "entity-ghost" and { "atm.ghost-of", e.ghost_prototype.localised_name } or e.localised_name
+    end
+  end
+  -- A localised list: "", a, ", ", b, ...
+  local list = { "" }
+  for i, name in ipairs(names) do
+    if i > 1 then list[#list + 1] = ", " end
+    list[#list + 1] = name
+    if i == 4 and #names > 4 then list[#list + 1] = ", ..." break end
+  end
+  return list
+end
+
+-- "Ask" mode: one row per taken spot (tick to demolish), all/none buttons,
+-- previous/next, and a camera on the current spot.
+local function add_taken_rows(frame, plan, taken)
+  local conflicts = plan.conflicts
+  frame.add({ type = "label", caption = { "atm.taken-ask", #conflicts } })
+  local buttons = frame.add({ type = "flow", direction = "horizontal" })
+  buttons.add({ type = "button", name = "atm-taken-all", caption = { "atm.taken-all" } })
+  buttons.add({ type = "button", name = "atm-taken-none", caption = { "atm.taken-none" } })
+  buttons.add({ type = "button", name = "atm-taken-prev", caption = "<", style = "tool_button" })
+  buttons.add({ type = "button", name = "atm-taken-next", caption = ">", style = "tool_button", tooltip = { "atm.taken-next" } })
+  local current = conflicts[taken.current]
+  local camera = frame.add({ type = "camera", name = "atm-taken-camera", position = current.position,
+    surface_index = plan.surface_index, zoom = 1.5 })
+  camera.style.width, camera.style.height = 320, 180
+  local pane = frame.add({ type = "scroll-pane", direction = "vertical" })
+  pane.style.maximal_height = 200
+  for k, conflict in ipairs(conflicts) do
+    local row = pane.add({ type = "flow", direction = "horizontal" })
+    row.style.vertical_align = "center"
+    row.add({ type = "checkbox", name = "atm-taken-pick-" .. k, tags = { conflict = k },
+      state = taken.demolish[k] or false,
+      caption = { "", k == taken.current and "▶ " or "", "#", k, ": ", blocker_names(conflict) } })
+    row.add({ type = "sprite-button", name = "atm-taken-show-" .. k, tags = { conflict = k }, sprite = "utility/search",
+      style = "mini_button", tooltip = { "atm.taken-show-tooltip" } })
+  end
+end
+
+local function add_taken_section(player, frame, plan, taken)
+  local flow = frame.add({ type = "flow", direction = "horizontal" })
+  flow.add({ type = "label", caption = { "atm.taken-label" }, tooltip = { "atm.taken-tooltip" } })
+  local items = {}
+  for i, p in ipairs(M.TAKEN_POLICIES) do items[i] = { "atm.taken-policy-" .. p } end
+  flow.add({ type = "drop-down", name = "atm-taken-policy", items = items, selected_index = policy_index(taken.policy),
+    tooltip = { "atm.taken-tooltip" } })
+  local conflicts = plan.conflicts or {}
+  if #conflicts == 0 then return end
+  if taken.policy == "demolish" then
+    frame.add({ type = "label", caption = { "atm.taken-demolish-count", #conflicts, #plan.demolitions } })
+  elseif taken.policy == "ask" then
+    add_taken_rows(frame, plan, taken)
+  end
+end
+
+local function open_gui(player, plan, length_info, truncated, taken)
   local frame = player.gui.screen.add({ type = "frame", name = FRAME, direction = "vertical", caption = { "atm.preview-title" } })
   local rail, chain = count_kinds(plan.placements)
   frame.add({ type = "label", caption = { "atm.placements-rail", rail } })
@@ -133,6 +201,7 @@ local function open_gui(player, plan, length_info, truncated)
     state = player.admin and storage.atm_instant and storage.atm_instant[player.index] or false,
     enabled = player.admin,
   })
+  add_taken_section(player, frame, plan, taken)
   local buttons = frame.add({ type = "flow", direction = "horizontal" })
   buttons.add({ type = "button", name = "atm-confirm", caption = { "atm.confirm" }, style = "confirm_button" })
   buttons.add({ type = "button", name = "atm-cancel", caption = { "atm.cancel" }, style = "back_button" })
@@ -176,7 +245,31 @@ function M.clear(player)
   if frame then frame.destroy() end
 end
 
-function M.show(player, plan, length_info)
+-- Entities in the way of a signal, boxed and numbered like the window rows.
+local function draw_conflicts(draw, conflicts)
+  for k, conflict in ipairs(conflicts or {}) do
+    for _, e in ipairs(conflict.blockers) do
+      if e.valid then
+        local box = e.selection_box
+        draw("draw_rectangle", { color = COLORS.warning, width = 3, left_top = box.left_top, right_bottom = box.right_bottom })
+      end
+    end
+    draw("draw_text", { text = "#" .. k, color = COLORS.warning, target = { x = conflict.position.x, y = conflict.position.y - 1 },
+      scale = 1.2, alignment = "center", vertical_alignment = "middle" })
+  end
+end
+
+-- Rebuilds only the window (the "ask" rows changed).
+function M.refresh_gui(player, plan, length_info, taken)
+  local frame = player.gui.screen[FRAME]
+  local location = frame and frame.location
+  if frame then frame.destroy() end
+  open_gui(player, plan, length_info, taken.truncated, taken)
+  if location then player.gui.screen[FRAME].location = location end
+end
+
+-- taken: { policy = "move"|"ask"|"demolish", demolish = { [conflict index] = bool }, current = index }
+function M.show(player, plan, length_info, taken)
   M.clear(player)
   local list = render_list(player)
   -- All objects go on the plan surface and are visible only to this player.
@@ -188,7 +281,9 @@ function M.show(player, plan, length_info)
   for _, placement in ipairs(plan.placements) do draw_placement(draw, placement) end
   for _, entity in ipairs(plan.removals) do draw_removal(draw, entity) end
   local truncated = draw_warnings(draw, plan.warnings)
-  open_gui(player, plan, length_info, truncated)
+  draw_conflicts(draw, plan.conflicts)
+  taken.truncated = truncated
+  open_gui(player, plan, length_info, truncated, taken)
 end
 
 return M

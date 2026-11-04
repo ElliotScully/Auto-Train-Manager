@@ -1,7 +1,9 @@
 -- Applies a plan from scripts/planner.lua, either through construction bots
 -- (ghosts + deconstruction/upgrade orders, one undo item) or instantly
 -- (the plan window's instant-build checkbox, editor or cheat mode, or
--- opts.instant for scripted use without a player).
+-- opts.instant for scripted use without a player). Entities on signal spots
+-- the player chose to clear (plan.demolitions) are removed with the old
+-- signals.
 -- Bot jobs are tracked in storage.atm_jobs and polled every 60 ticks.
 
 local build_progress = require("scripts.build_progress")
@@ -10,6 +12,9 @@ local M = {}
 
 local CHECK_INTERVAL = 60
 local TIMEOUT_TICKS = 36000
+-- No step done for this long: release the trains and point at what is left.
+local STALL_TICKS = 7200
+local STALL_SHOWN = 3
 
 local SIGNAL_NAMES = { rail = "rail-signal", chain = "rail-chain-signal" }
 
@@ -98,9 +103,25 @@ local function landfill_tiles(plan, surface, force)
   return tiles
 end
 
+-- Instant mode mines what stands on a signal spot (items spill on the
+-- ground), so nothing is lost silently.
+local function demolish_instant(entity)
+  if entity.type == "entity-ghost" then
+    entity.destroy()
+  elseif not entity.mine { force = true, raise_destroyed = true } then
+    entity.destroy { raise_destroy = true }
+  end
+end
+
 local function execute_instant(player, plan, surface, force, tiles)
   if #tiles > 0 then surface.set_tiles(tiles, true, false) end
   local removed, placed = 0, 0
+  for _, entity in ipairs(plan.demolitions or {}) do
+    if entity.valid then
+      demolish_instant(entity)
+      removed = removed + 1
+    end
+  end
   for _, entity in ipairs(plan.removals) do
     if entity.valid then
       entity.destroy()
@@ -161,7 +182,10 @@ local function execute_bots(player, plan, surface, force, tiles)
   end
 
   local removals = {}
-  for _, entity in ipairs(plan.removals) do
+  local to_remove = {}
+  for _, entity in ipairs(plan.demolitions or {}) do to_remove[#to_remove + 1] = entity end
+  for _, entity in ipairs(plan.removals) do to_remove[#to_remove + 1] = entity end
+  for _, entity in ipairs(to_remove) do
     if entity.valid and not swapped[entity.unit_number] then
       if entity.type == "entity-ghost" then
         entity.destroy()
@@ -299,6 +323,35 @@ local function finish(job_id, job, message)
   notify(job.player_index and game.get_player(job.player_index), message)
 end
 
+-- Gps tags of the first few steps still waiting.
+local function waiting_spots(job)
+  local tags = {}
+  local function add(entity)
+    if #tags < STALL_SHOWN then tags[#tags + 1] = format_position(entity.position) end
+  end
+  for _, ghost in ipairs(job.ghosts) do if ghost.valid then add(ghost) end end
+  for _, entity in ipairs(job.removals) do
+    if entity.valid and entity.to_be_deconstructed() then add(entity) end
+  end
+  return table.concat(tags, " ")
+end
+
+-- Robots that cannot reach or build a step (no items, out of range, a spot
+-- they refuse) would keep the trains paused until the timeout.
+local function check_stall(job, tick)
+  local pending = pending_steps(job)
+  if pending ~= job.last_pending then
+    job.last_pending, job.last_change_tick = pending, tick
+    return
+  end
+  if tick - (job.last_change_tick or job.started_tick) < STALL_TICKS or #job.paused_trains == 0 then return end
+  resume_trains(job.paused_trains)
+  job.paused_trains = {}
+  notify(job.player_index and game.get_player(job.player_index), string.format(
+    "Auto Train Manager: job %d made no progress for 2 minutes, trains resumed. %d steps still waiting, e.g. %s",
+    job.id, pending, waiting_spots(job)))
+end
+
 function M.on_tick(event)
   if event.tick % CHECK_INTERVAL ~= 0 then return end
   local jobs = storage.atm_jobs
@@ -317,6 +370,7 @@ function M.on_tick(event)
   end
   for _, id in ipairs(ids) do
     local job = jobs[id]
+    check_stall(job, event.tick)
     if job_done(job) then
       finish(id, job, string.format("Auto Train Manager: job %d complete, trains resumed.", id))
     elseif event.tick - job.started_tick >= TIMEOUT_TICKS then

@@ -251,30 +251,48 @@ local function on_other_track(surface, loc, joint, shape_of)
   return false
 end
 
--- True when an entity (or the ghost of one) on a ground signal spot would
--- keep the signal from being built: a belt, inserter, pole, train stop,
--- tree... can_place_entity cannot tell: its ghost checks pass over other
--- entities, and its other checks also refuse water, which the executor
--- covers. Rails and signals do not count: the engine places signals beside
--- rails, and every signal in the selection is removed (a placement on one
--- that stays is dropped later). Nor does anything marked for deconstruction.
+-- Entities (or ghosts) on a ground signal spot that would keep the signal
+-- from being built: a belt, inserter, pole, train stop, tree...
+-- can_place_entity cannot tell: its ghost checks pass over other entities,
+-- and its other checks also refuse water, which the executor covers. Rails
+-- and signals do not count: the engine places signals beside rails, and
+-- every signal in the selection is removed (a placement on one that stays
+-- is dropped later). Nor does anything marked for deconstruction.
 local IGNORED_TYPES = {}
 for _, t in ipairs(rail_graph.RAIL_TYPES) do IGNORED_TYPES[t] = true end
 for _, t in ipairs(rail_graph.SIGNAL_TYPES) do IGNORED_TYPES[t] = true end
-local function entity_in_the_way(surface, position)
+local function entities_in_the_way(surface, position)
   local signal = prototypes.entity["rail-signal"]
   local layers, box = signal.collision_mask.layers, signal.collision_box
+  local found = {}
   for _, e in ipairs(surface.find_entities_filtered { area = {
       { position.x + box.left_top.x, position.y + box.left_top.y },
       { position.x + box.right_bottom.x, position.y + box.right_bottom.y } } }) do
     local prototype = e.type == "entity-ghost" and e.ghost_prototype or e.prototype
     if not IGNORED_TYPES[prototype.type] and not e.to_be_deconstructed() then
       for layer in pairs(prototype.collision_mask.layers) do
-        if layers[layer] then return true end
+        if layers[layer] then
+          found[#found + 1] = e
+          break
+        end
       end
     end
   end
-  return false
+  return found
+end
+
+function M.spot_taken(surface, position)
+  return #entities_in_the_way(surface, position) > 0
+end
+
+-- Whether the force may have `e` demolished to make room for a signal: its
+-- own buildings and ghosts, and neutral trees, rocks and the like. Never
+-- another force's buildings, characters or vehicles.
+local function demolishable(e, force_name)
+  if e.type == "character" or e.type == "car" or e.type == "spider-vehicle" then return false end
+  if e.type == "entity-ghost" then return e.force.name == force_name end
+  if e.force.name ~= force_name and e.force.name ~= "neutral" then return false end
+  return e.prototype.mineable_properties.minable
 end
 
 -- True when construction robots could never build a signal on the ground
@@ -327,11 +345,19 @@ local function spot_of_other_joint(surface, loc, joint)
   return false
 end
 
+-- Whether the plan may demolish what stands on `loc` (opts.demolish of
+-- M.start: true for every spot, or a set of location keys).
+local function may_demolish(job, loc)
+  local allowed = job.demolish
+  return allowed == true or (type(allowed) == "table" and allowed[rail_graph.location_key(loc)] or false)
+end
+
 -- The first usable spot of `spots` for a signal at `joint`, or false. The
 -- joint must not lie under another rail; a spot must be clear of other
 -- tracks and of other entities, and robots must be able to build there (a
 -- signal already there proves the spot; ground entities do not block
--- elevated spots).
+-- elevated spots). Where every spot is taken, one whose entities may be
+-- demolished (may_demolish) is used, its entities kept in job.blockers.
 -- A spot that already holds a signal goes first: keeping it is fewer changes.
 -- Each spot carries `owner`, the rail a signal there attaches to; the result
 -- is a copy of the location with it.
@@ -353,12 +379,28 @@ local function usable_spot(job, joint, spots)
   for _, loc in ipairs(spots) do
     if not proven(loc) then ordered[#ordered + 1] = loc end
   end
+  -- The first spot free but for things the player lets us demolish.
+  local blocked, blockers
   for _, loc in ipairs(ordered) do
-    if not on_other_track(surface, loc, joint, shape)
-      and (proven(loc) or (not robots_refuse(surface, job.force_name, loc)
-        and (loc.rail_layer ~= 0 or not entity_in_the_way(surface, loc.position)))) then
-      return { position = loc.position, direction = loc.direction, rail_layer = loc.rail_layer, owner = loc.owner }
+    if not on_other_track(surface, loc, joint, shape) then
+      local in_the_way = (proven(loc) or loc.rail_layer ~= 0) and {} or entities_in_the_way(surface, loc.position)
+      if #in_the_way == 0 then
+        if proven(loc) or not robots_refuse(surface, job.force_name, loc) then
+          return { position = loc.position, direction = loc.direction, rail_layer = loc.rail_layer, owner = loc.owner }
+        end
+      elseif not blocked and may_demolish(job, loc) then
+        -- The engine's build checks all fail with an entity on the spot, so
+        -- they cannot be asked here; the measured rules already left out
+        -- the spots robots refuse, and unminable things (cliffs) stay.
+        local ok = true
+        for _, e in ipairs(in_the_way) do ok = ok and demolishable(e, job.force_name) end
+        if ok then blocked, blockers = loc, in_the_way end
+      end
     end
+  end
+  if blocked then
+    job.blockers[rail_graph.location_key(blocked)] = blockers
+    return { position = blocked.position, direction = blocked.direction, rail_layer = blocked.rail_layer, owner = blocked.owner }
   end
   return false
 end
@@ -1086,7 +1128,7 @@ STAGES[#STAGES + 1] = { name = "junctions", run = function(job)
   end
   job.cluster_of = clusters.finish_find(job.graph, job.find)
   job.find = nil
-  job.spot_cache, job.spot_shapes = {}, {}
+  job.spot_cache, job.spot_shapes, job.blockers = {}, {}, {}
   job.cursor = 1
   return true
 end }
@@ -1373,9 +1415,22 @@ STAGES[#STAGES + 1] = { name = "removals", run = function(job, surface, force)
       rail_graph.hold_slots(taken, slots, p.direction)
     end
   end
-  local final_placements = {}
+  -- Spots taken by entities the player lets us demolish: one conflict per
+  -- placement there, and every such entity once in demolitions.
+  local final_placements, conflicts, demolitions = {}, {}, {}
   for i, p in ipairs(new_placements) do
-    if accepted[i] then final_placements[#final_placements + 1] = p end
+    if accepted[i] then
+      final_placements[#final_placements + 1] = p
+      local blockers = job.blockers[rail_graph.location_key(p)]
+      if blockers then
+        conflicts[#conflicts + 1] = { key = rail_graph.location_key(p), position = copy_position(p.position), blockers = blockers }
+        for _, e in ipairs(blockers) do
+          local seen = false
+          for _, d in ipairs(demolitions) do seen = seen or d == e end
+          if not seen then demolitions[#demolitions + 1] = e end
+        end
+      end
+    end
   end
   local removals = {}
   for n, c in ipairs(candidates) do
@@ -1397,6 +1452,8 @@ STAGES[#STAGES + 1] = { name = "removals", run = function(job, surface, force)
     stops = job.plan_stops,
     removals = removals,
     placements = final_placements,
+    conflicts = conflicts, -- { key, position, blockers = { LuaEntity, ... } }
+    demolitions = demolitions, -- entities to remove so conflict placements can be built
     warnings = job.warnings,
     kept_placements = kept_placements, -- existing signals that already match
     stats = { rails = #plan_rails, clusters = job.cluster_count, kept = #kept_placements },
@@ -1416,6 +1473,9 @@ function M.start(surface, force, area, opts)
     -- Test knobs: zone_gap (tiles), instead of the atm-zone-gap setting.
     tuning = (opts and opts.tuning) or {},
     drive_side = (opts and opts.drive_side) or settings.global["atm-drive-side"].value,
+    -- Where every spot of a joint is taken: true demolishes what stands on
+    -- one, a set of location keys only on those spots; nil moves the signal.
+    demolish = opts and opts.demolish,
     stage = 1,
     fraction = 0,
   }
@@ -1427,6 +1487,7 @@ function M.step(job)
   if job.done then return true end
   job.tuning = job.tuning or {} -- jobs saved by an older version
   job.two_way = job.two_way or {}
+  job.blockers = job.blockers or {}
   local stage = STAGES[job.stage]
   if not stage then return true end
   local surface, force = game.get_surface(job.surface_index), game.forces[job.force_name]

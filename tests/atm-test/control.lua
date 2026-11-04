@@ -83,9 +83,9 @@ end
 
 local function area(x0, y0, x1, y1) return { left_top = { x = x0, y = y0 }, right_bottom = { x = x1, y = y1 } } end
 
-local function plan(surface, a, length)
+local function plan(surface, a, length, demolish)
   -- The cases check junction zones: group junctions closer than a train.
-  return remote.call("auto-train-manager", "plan", surface.index, force.name, a, length or L, { zone_gap = length or L })
+  return remote.call("auto-train-manager", "plan", surface.index, force.name, a, length or L, { zone_gap = length or L }, demolish)
 end
 
 local function count(list, pred)
@@ -816,9 +816,56 @@ cases.landfill_bot_mode = function()
   }
 end
 
+-- Every spot of the fork layout taken by a pole. "Move" (no demolish)
+-- never plans on them; "demolish" plans on a taken spot only where a joint
+-- has no free one, lists the poles to remove, and robots clear them and
+-- build the signals. A set of spot keys clears only those; another force's
+-- buildings are never demolished.
+cases.taken_spots_demolished = function()
+  local s = new_surface("taken")
+  local rails = line(s, 1, 0, 80)
+  signal_at(s, rails[1].get_rail_end(FRONT).out_signal_location, "rail-chain-signal")
+  bypass(s, rails[20].get_rail_end(FRONT), 20)
+  local a = area(-10, -170, 20, 5)
+  local key = function(pos) return string.format("%g,%g", pos.x, pos.y) end
+  local taken = {}
+  local other = game.forces["atm-other"] or game.create_force("atm-other")
+  local foreign
+  for i, pl in ipairs(plan(s, a).placements) do
+    local pole = s.create_entity { name = "small-electric-pole", position = pl.position, force = i == 1 and other or force }
+    assert(pole, "pole not placed")
+    if i == 1 then foreign = pl.position end
+    taken[key(pl.position)] = pole
+  end
+
+  local moved = plan(s, a)
+  check(#moved.conflicts == 0 and #moved.demolitions == 0, "move mode must not demolish")
+  for _, pl in ipairs(moved.placements) do check(not taken[key(pl.position)], "move mode planned on a taken spot") end
+
+  local p = plan(s, a, nil, true)
+  check(#p.conflicts > 0, "demolish mode found no taken spot to clear")
+  local on_taken = count(p.placements, function(pl) return taken[key(pl.position)] ~= nil end)
+  check(on_taken == #p.conflicts, "conflicts " .. #p.conflicts .. " but placements on taken spots " .. on_taken)
+  for _, c in ipairs(p.conflicts) do
+    check(key(c.position) ~= key(foreign), "planned to demolish another force's pole")
+    check(#c.blockers == 1 and c.blockers[1] == taken[key(c.position)], "conflict blockers are not its pole")
+  end
+  check(#p.demolitions == #p.conflicts, "each pole should be demolished once")
+
+  local one = plan(s, a, nil, { [p.conflicts[1].key] = true })
+  check(#one.conflicts == 1 and one.conflicts[1].key == p.conflicts[1].key, "a chosen spot set must clear only those spots")
+
+  robot_network(s, { x = 14, y = -80 })
+  check(execute(p), "bot mode should return a job id")
+  return { { delay = 900, fn = function()
+    for _, e in ipairs(p.demolitions) do check(not e.valid, "pole on a signal spot not demolished") end
+    robots_built(s, p, 0).fn()
+  end } }
+end
+
 local CASE_ORDER = {
   "straight_line", "existing_signals_kept", "fork_merge", "crossing", "t_junction_crossing_curves", "siding_crossover", "station_stacker", "station_siding_in_zone",
-  "two_way_skipped", "edge_signals_replaced", "edge_beside_outside_signal", "occupied_edge_spots", "occupied_signal_spots", "elevated_line", "ramp_line", "ramps_built_by_robots",
+  "two_way_skipped", "edge_signals_replaced", "edge_beside_outside_signal", "occupied_edge_spots", "occupied_signal_spots", "elevated_line", "ramp_line", "ramps_built_by_robots", "taken_spots_demolished",
   "two_way_spur", "double_track_drive_side", "train_direction",
   "bot_mode", "unpause_trains", "instant_mode", "landfill_instant_mode", "landfill_bot_mode",
 }

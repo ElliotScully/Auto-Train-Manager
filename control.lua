@@ -11,6 +11,9 @@ local function init_storage()
   storage.atm_previews = storage.atm_previews or {}
   storage.atm_renders = storage.atm_renders or {}
   storage.atm_instant = storage.atm_instant or {}
+  -- Per player: what to do where every signal spot of a joint is taken
+  -- ("move" | "ask" | "demolish", see preview.TAKEN_POLICIES).
+  storage.atm_taken_policy = storage.atm_taken_policy or {}
   -- Running plans, one per player: { job, execute = bool }. Each tick runs
   -- one slice of every job; the job is plain data, so it survives saves and
   -- is the same on every multiplayer client.
@@ -28,13 +31,21 @@ local function cancel_job(player_index)
   if player then preview.clear_progress(player) end
 end
 
+local function taken_policy(player)
+  return (storage.atm_taken_policy or {})[player.index] or "move"
+end
+
 -- Starts planning `area`. execute = true builds the plan as soon as it is
 -- ready (a re-plan at confirm time) instead of showing the preview.
-local function start_plan(player, surface, area, execute)
+-- demolish: see planner.start; by default from the player's taken-spot policy.
+local function start_plan(player, surface, area, execute, demolish)
   cancel_job(player.index)
   preview.clear(player)
   storage.atm_previews[player.index] = nil
-  storage.atm_plan_jobs[player.index] = { job = planner.start(surface, player.force, area), execute = execute }
+  if demolish == nil and taken_policy(player) ~= "move" then demolish = true end
+  storage.atm_plan_jobs[player.index] = {
+    job = planner.start(surface, player.force, area, { demolish = demolish }), execute = execute,
+  }
   preview.show_progress(player, planner.progress(storage.atm_plan_jobs[player.index].job))
 end
 
@@ -53,8 +64,9 @@ local function finish_job(player, entry)
   if entry.execute then
     execute_plan(player, plan)
   else
-    storage.atm_previews[player.index] = { plan = plan, length_info = plan.length_info }
-    preview.show(player, plan, plan.length_info)
+    local taken = { policy = taken_policy(player), demolish = {}, current = 1 }
+    storage.atm_previews[player.index] = { plan = plan, length_info = plan.length_info, taken = taken }
+    preview.show(player, plan, plan.length_info, taken)
   end
 end
 
@@ -102,6 +114,8 @@ script.on_event(defines.events.on_player_alt_selected_area, function(event)
   storage.atm_previews[player.index] = nil
 end)
 
+-- Rails or old signals gone, or something built on a planned spot since
+-- planning (a spot whose entities are to be demolished does not count).
 local function plan_is_stale(plan)
   for _, rail in ipairs(plan.rails) do
     if not rail.valid then return true end
@@ -109,7 +123,26 @@ local function plan_is_stale(plan)
   for _, entity in ipairs(plan.removals) do
     if not entity.valid then return true end
   end
+  local surface = game.get_surface(plan.surface_index)
+  local clearing = {}
+  for _, c in ipairs(plan.conflicts or {}) do clearing[string.format("%g,%g", c.position.x, c.position.y)] = true end
+  for _, p in ipairs(plan.placements) do
+    if p.rail_layer == defines.rail_layer.ground and not clearing[string.format("%g,%g", p.position.x, p.position.y)]
+      and planner.spot_taken(surface, p.position) then
+      return true
+    end
+  end
   return false
+end
+
+-- Location keys of the taken spots the player ticked in "ask" mode, and
+-- whether that is all of them.
+local function chosen_demolitions(entry)
+  local keys, all = {}, true
+  for k, conflict in ipairs(entry.plan.conflicts or {}) do
+    if entry.taken.demolish[k] then keys[conflict.key] = true else all = false end
+  end
+  return keys, all
 end
 
 local function confirm(player)
@@ -119,19 +152,41 @@ local function confirm(player)
   if not entry then return end
 
   local plan = entry.plan
-  if plan_is_stale(plan) then
-    local surface = game.get_surface(plan.surface_index)
-    if surface then start_plan(player, surface, plan.area, true) end
+  local surface = game.get_surface(plan.surface_index)
+  -- "Ask" with some spots left alone: plan again with only the ticked spots
+  -- cleared, so the signals of the others move as in "move" mode.
+  local demolish, all = nil, true
+  if entry.taken and entry.taken.policy == "ask" then demolish, all = chosen_demolitions(entry) end
+  if not all or plan_is_stale(plan) then
+    if surface then start_plan(player, surface, plan.area, true, demolish) end
     return
   end
   execute_plan(player, plan)
 end
 
-script.on_event(defines.events.on_gui_click, function(event)
-  local element = event.element
-  if not (element and element.valid) then return end
-  local player = game.get_player(event.player_index)
-  if not player then return end
+-- Plan window controls for taken spots.
+local function on_taken_click(player, element)
+  local entry = storage.atm_previews[player.index]
+  if not (entry and entry.taken) then return end
+  local taken, conflicts = entry.taken, entry.plan.conflicts or {}
+  local name = element.name
+  if name == "atm-taken-all" or name == "atm-taken-none" then
+    for k = 1, #conflicts do taken.demolish[k] = name == "atm-taken-all" end
+  elseif name == "atm-taken-next" then
+    taken.current = taken.current % #conflicts + 1
+  elseif name == "atm-taken-prev" then
+    taken.current = (taken.current - 2) % #conflicts + 1
+  elseif name:find("^atm%-taken%-show%-") then
+    taken.current = element.tags.conflict
+    player.set_controller({ type = defines.controllers.remote, position = conflicts[taken.current].position,
+      surface = entry.plan.surface_index })
+  else
+    return
+  end
+  preview.refresh_gui(player, entry.plan, entry.length_info, taken)
+end
+
+local function on_click(player, element)
   if element.name == "atm-confirm" then
     confirm(player)
   elseif element.name == "atm-cancel" then
@@ -141,8 +196,43 @@ script.on_event(defines.events.on_gui_click, function(event)
     cancel_job(player.index)
   elseif element.name == "atm-unpause" then
     executor.unpause_trains(player.index)
+  elseif element.name:find("^atm%-taken%-") then
+    on_taken_click(player, element)
   end
-end)
+end
+
+-- Changing the taken-spot policy plans the selection again, so the preview
+-- always shows what Confirm builds.
+local function on_selection(player, element)
+  if element.name ~= "atm-taken-policy" then return end
+  storage.atm_taken_policy = storage.atm_taken_policy or {}
+  storage.atm_taken_policy[player.index] = preview.TAKEN_POLICIES[element.selected_index]
+  local entry = storage.atm_previews[player.index]
+  local surface = entry and game.get_surface(entry.plan.surface_index)
+  if surface then start_plan(player, surface, entry.plan.area, false) end
+end
+
+local function on_checked(player, element)
+  if element.name == "atm-instant" then
+    storage.atm_instant = storage.atm_instant or {}
+    storage.atm_instant[player.index] = player.admin and element.state or nil
+  elseif element.name:find("^atm%-taken%-pick%-") then
+    local entry = storage.atm_previews[player.index]
+    if entry and entry.taken then entry.taken.demolish[element.tags.conflict] = element.state end
+  end
+end
+
+local function gui_handler(handler)
+  return function(event)
+    local element = event.element
+    if not (element and element.valid) then return end
+    local player = game.get_player(event.player_index)
+    if player then handler(player, element) end
+  end
+end
+script.on_event(defines.events.on_gui_click, gui_handler(on_click))
+script.on_event(defines.events.on_gui_selection_state_changed, gui_handler(on_selection))
+script.on_event(defines.events.on_gui_checked_state_changed, gui_handler(on_checked))
 
 local function give_planner(player)
   if not player.clear_cursor() or not player.cursor_stack then return end
@@ -155,17 +245,9 @@ script.on_event("atm-give-planner", function(event)
   if player then give_planner(player) end
 end)
 
-script.on_event(defines.events.on_gui_checked_state_changed, function(event)
-  local element = event.element
-  if not (element and element.valid and element.name == "atm-instant") then return end
-  local player = game.get_player(event.player_index)
-  if not player then return end
-  storage.atm_instant = storage.atm_instant or {}
-  storage.atm_instant[player.index] = player.admin and element.state or nil
-end)
-
 script.on_event(defines.events.on_player_removed, function(event)
   if storage.atm_instant then storage.atm_instant[event.player_index] = nil end
+  if storage.atm_taken_policy then storage.atm_taken_policy[event.player_index] = nil end
   if storage.atm_plan_jobs then storage.atm_plan_jobs[event.player_index] = nil end
   storage.atm_previews[event.player_index] = nil
 end)
@@ -180,6 +262,31 @@ remote.add_interface("auto-train-manager-ui", {
   confirm = function(player_index)
     local player = game.get_player(player_index)
     if player then confirm(player) end
+  end,
+  -- Uses the named element of the player's screen GUI as the player would:
+  -- a click, or for a checkbox / drop-down setting `value` (state / index).
+  -- Returns false when there is no such element.
+  press = function(player_index, name, value)
+    local player = game.get_player(player_index)
+    local function find(element)
+      if element.name == name then return element end
+      for _, child in ipairs(element.children) do
+        local found = find(child)
+        if found then return found end
+      end
+    end
+    local element = player and find(player.gui.screen)
+    if not element then return false end
+    if element.type == "checkbox" then
+      element.state = value
+      on_checked(player, element)
+    elseif element.type == "drop-down" then
+      element.selected_index = value
+      on_selection(player, element)
+    else
+      on_click(player, element)
+    end
+    return true
   end,
 })
 
