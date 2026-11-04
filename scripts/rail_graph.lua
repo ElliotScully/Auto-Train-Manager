@@ -10,6 +10,8 @@
 --    guards trains leaving the rail through E; in_signal_location guards
 --    trains entering the rail through E.
 --  * Ghost signals do not expose rail_layer.
+local waterways = require("scripts.waterways")
+
 local M = {}
 
 M.RAIL_TYPES = {
@@ -27,7 +29,8 @@ M.SIGNAL_TYPES = { "rail-signal", "rail-chain-signal" }
 --  * the alternative locations of half diagonals and curved-a rails;
 --  * every location of a rail ramp, at both ends: the neighbouring rail's
 --    locations at the same joint are fine.
--- All other locations are fine.
+-- All other locations are fine. Cargo Ships' waterways share the rail
+-- types and measure the same with buoys on water (2.1.24).
 local NO_ALTERNATIVE_SPOTS = {
   ["half-diagonal-rail"] = true, ["curved-rail-a"] = true,
   ["elevated-half-diagonal-rail"] = true, ["elevated-curved-rail-a"] = true,
@@ -40,8 +43,9 @@ function M.alternative_spots_usable(rail)
 end
 
 -- Whether signals may be planned on any of the rail's own locations.
+-- Never on a Cargo Ships bridge: Cargo Ships signals it itself.
 function M.spots_usable(rail)
-  return not NO_SPOTS[rail.type]
+  return not (NO_SPOTS[rail.type] or waterways.is_bridge_rail(rail))
 end
 
 local FRONT = defines.rail_direction.front
@@ -73,7 +77,8 @@ local function inside(area, pos)
 end
 
 -- Rails of `force` whose centre lies inside `area` and has x0 <= x < x1
--- (a vertical strip, so collecting can be spread over ticks).
+-- (a vertical strip, so collecting can be spread over ticks). Cargo Ships
+-- bridges are left out: to the plan they are track outside the selection.
 function M.collect_strip(surface, force, area, x0, x1)
   local strip = {
     left_top = { x = math.max(area.left_top.x, x0 - 4), y = area.left_top.y },
@@ -82,7 +87,8 @@ function M.collect_strip(surface, force, area, x0, x1)
   local rails = {}
   for _, rail in ipairs(surface.find_entities_filtered{ area = strip, type = M.RAIL_TYPES, force = force }) do
     local p = rail.position
-    if p.x >= x0 and p.x < x1 and inside(area, p) and not rail.name:find("^dummy%-") then
+    if p.x >= x0 and p.x < x1 and inside(area, p) and not rail.name:find("^dummy%-")
+        and not waterways.is_bridge_rail(rail) then
       rails[#rails + 1] = rail
     end
   end
@@ -138,6 +144,7 @@ local function end_info(rail, rail_end, index_of)
     alt_in_loc = re.alternative_in_signal_location,
     usable = M.spots_usable(rail),
     alt_usable = M.alternative_spots_usable(rail),
+    waterway = waterways.is_waterway(rail), -- buoys, not rail signals
     neighbours = {},
   }
   for _, connection in ipairs(CONNECTIONS) do
@@ -154,7 +161,7 @@ local function end_info(rail, rail_end, index_of)
   return info
 end
 
--- graph.ends[i][end] = { index = i, location, out_loc, in_loc, alt_out_loc, alt_in_loc, usable, alt_usable,
+-- graph.ends[i][end] = { index = i, location, out_loc, in_loc, alt_out_loc, alt_in_loc, usable, alt_usable, waterway,
 --                        neighbours = { {rail, index|nil, rail_end}, ... } }
 -- Built in two parts so a plan can spread the work over ticks:
 -- M.new_graph, then M.build_ends(graph, i) for every rail.
@@ -261,8 +268,12 @@ function M.index_signals(surface, force, area)
     list[#list + 1] = s
   end
   for _, e in ipairs(surface.find_entities_filtered{ area = search, type = M.SIGNAL_TYPES, force = force }) do
-    -- detached: built where no rail takes it (it guards nothing).
-    add({ entity = e, type = e.type, ghost = false, layer = e.rail_layer, detached = #e.get_connected_rails() == 0 })
+    -- detached: built where no rail takes it (it guards nothing). wrong: a
+    -- rail signal on a waterway, or a buoy on a rail. bridge: a signal of a
+    -- Cargo Ships bridge (both ways at every entrance; never removed).
+    local rails = e.get_connected_rails()
+    add({ entity = e, type = e.type, ghost = false, layer = e.rail_layer, detached = #rails == 0,
+      wrong = not waterways.signal_fits(e, rails), bridge = waterways.is_bridge_signal(e) })
   end
   for _, e in ipairs(surface.find_entities_filtered{ area = search, type = "entity-ghost", ghost_type = M.SIGNAL_TYPES, force = force }) do
     add({ entity = e, type = e.ghost_type, ghost = true })
@@ -270,7 +281,7 @@ function M.index_signals(surface, force, area)
   return { by_key = by_key }
 end
 
--- Signals of the index at a location: array of { entity, kind, ghost, detached }.
+-- Signals of the index at a location: array of { entity, kind, ghost, detached, wrong, bridge }.
 function M.signals_at(index, loc)
   local result = {}
   for _, s in ipairs(index.by_key[xyd_key(loc.position, loc.direction)] or {}) do

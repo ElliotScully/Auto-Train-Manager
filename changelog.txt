@@ -5,6 +5,7 @@ Date: 2026-11-04
     - New "If a signal spot is taken" choice in the plan window, remembered per player: move the signal (as before), ask for each taken spot (with a camera view, demolish all / skip all and next buttons), or demolish what is in the way. Free spots are always used first; only your own buildings and ghosts and neutral trees and rocks are demolished, in the same undo step as the signals.
     - Confirm plans again when something was built on a planned signal spot after the preview.
     - A build that makes no progress for 2 minutes releases the paused trains and says where it is waiting.
+    - Cargo Ships support (optional): waterways get buoys and chain buoys by the same rules as rails, existing buoys are kept where they fit, ports count as stations and ships set the block length. Selections with both rails and waterways signal each with its own signals. No landfill is placed on or next to waterways, and Cargo Ships bridges and their signals are left untouched.
   Bugfixes:
     - Do not plan signals on the top end of a rail ramp, where it meets elevated track. Construction robots never build there (instant build did), so the ghost stayed unbuilt and trains stayed paused. The signal now goes on the elevated rail next to the ramp.
 ---------------------------------------------------------------------------------------------------

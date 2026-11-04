@@ -4,6 +4,7 @@ local rail_graph = require("scripts.rail_graph")
 local direction = require("scripts.direction")
 local clusters = require("scripts.clusters")
 local train_length_mod = require("scripts.train_length")
+local waterways = require("scripts.waterways")
 
 local M = {}
 
@@ -251,8 +252,9 @@ local function on_other_track(surface, loc, joint, shape_of)
   return false
 end
 
--- Entities (or ghosts) on a ground signal spot that would keep the signal
--- from being built: a belt, inserter, pole, train stop, tree...
+-- Entities (or ghosts) on a ground signal spot (`loc`, a buoy spot when
+-- loc.waterway) that would keep the signal from being built: a belt,
+-- inserter, pole, train stop, tree...
 -- can_place_entity cannot tell: its ghost checks pass over other entities,
 -- and its other checks also refuse water, which the executor covers. Rails
 -- and signals do not count: the engine places signals beside rails, and
@@ -261,8 +263,9 @@ end
 local IGNORED_TYPES = {}
 for _, t in ipairs(rail_graph.RAIL_TYPES) do IGNORED_TYPES[t] = true end
 for _, t in ipairs(rail_graph.SIGNAL_TYPES) do IGNORED_TYPES[t] = true end
-local function entities_in_the_way(surface, position)
-  local signal = prototypes.entity["rail-signal"]
+local function entities_in_the_way(surface, loc)
+  local position = loc.position
+  local signal = prototypes.entity[waterways.signal_name("rail", loc.waterway)]
   local layers, box = signal.collision_mask.layers, signal.collision_box
   local found = {}
   for _, e in ipairs(surface.find_entities_filtered { area = {
@@ -281,8 +284,9 @@ local function entities_in_the_way(surface, position)
   return found
 end
 
-function M.spot_taken(surface, position)
-  return #entities_in_the_way(surface, position) > 0
+-- loc: { position, waterway } (a placement will do).
+function M.spot_taken(surface, loc)
+  return #entities_in_the_way(surface, loc) > 0
 end
 
 -- Whether the force may have `e` demolished to make room for a signal: its
@@ -302,14 +306,21 @@ end
 -- (alternative_spots_usable, spots_usable) cover both layers.
 -- Spots on water (the executor covers it first) or holding a signal
 -- (removed first) are left to the other checks, as the engine refuses
--- those too; ghosts do not count.
+-- those too; ghosts do not count. Buoys (waterway spots) float: a spot on
+-- land is refused, even under a signal. So is a rail signal on water the
+-- executor must not cover, by a waterway (waterways.keep_water).
 local function robots_refuse(surface, force_name, loc)
   if loc.rail_layer ~= defines.rail_layer.ground then return false end
-  if surface.get_tile(loc.position).collides_with("water_tile") then return false end
+  local water = surface.get_tile(loc.position).collides_with("water_tile")
+  if loc.waterway then
+    if not water then return true end
+  elseif water and not waterways.keep_water(surface, loc.position) then
+    return false
+  end
   if surface.count_entities_filtered { position = loc.position, radius = 0.5, type = rail_graph.SIGNAL_TYPES } > 0 then
     return false
   end
-  return not surface.can_place_entity { name = "rail-signal", position = loc.position,
+  return not surface.can_place_entity { name = waterways.signal_name("rail", loc.waterway), position = loc.position,
     direction = loc.direction, force = force_name, build_check_type = defines.build_check_type.ghost_revive }
 end
 
@@ -359,16 +370,23 @@ end
 -- elevated spots). Where every spot is taken, one whose entities may be
 -- demolished (may_demolish) is used, its entities kept in job.blockers.
 -- A spot that already holds a signal goes first: keeping it is fewer changes.
--- Each spot carries `owner`, the rail a signal there attaches to; the result
--- is a copy of the location with it.
+-- Each spot carries `owner`, the rail a signal there attaches to, and
+-- `waterway` (a buoy goes there); the result is a copy of the location with
+-- them.
+local function copy_spot(loc)
+  return { position = loc.position, direction = loc.direction, rail_layer = loc.rail_layer,
+    owner = loc.owner, waterway = loc.waterway }
+end
+
 local function usable_spot(job, joint, spots)
   local surface = game.get_surface(job.surface_index)
   local function shape(rail) return shape_of(job, rail) end
   if joint_covered(surface, joint, shape) then return false end
-  -- A signal attached there proves the spot; a detached one proves nothing.
+  -- A signal attached there proves the spot; a detached one proves nothing,
+  -- nor does a rail signal on a waterway (or a buoy on a rail).
   local function proven(loc)
     for _, sg in ipairs(rail_graph.signals_at(job.signals, loc)) do
-      if not sg.ghost and not sg.detached then return true end
+      if not sg.ghost and not sg.detached and not sg.wrong then return true end
     end
     return false
   end
@@ -383,10 +401,10 @@ local function usable_spot(job, joint, spots)
   local blocked, blockers
   for _, loc in ipairs(ordered) do
     if not on_other_track(surface, loc, joint, shape) then
-      local in_the_way = (proven(loc) or loc.rail_layer ~= 0) and {} or entities_in_the_way(surface, loc.position)
+      local in_the_way = (proven(loc) or loc.rail_layer ~= 0) and {} or entities_in_the_way(surface, loc)
       if #in_the_way == 0 then
         if proven(loc) or not robots_refuse(surface, job.force_name, loc) then
-          return { position = loc.position, direction = loc.direction, rail_layer = loc.rail_layer, owner = loc.owner }
+          return copy_spot(loc)
         end
       elseif not blocked and may_demolish(job, loc) then
         -- The engine's build checks all fail with an entity on the spot, so
@@ -400,7 +418,7 @@ local function usable_spot(job, joint, spots)
   end
   if blocked then
     job.blockers[rail_graph.location_key(blocked)] = blockers
-    return { position = blocked.position, direction = blocked.direction, rail_layer = blocked.rail_layer, owner = blocked.owner }
+    return copy_spot(blocked)
   end
   return false
 end
@@ -417,18 +435,19 @@ local function spot_for(job, info)
   local cached = job.spot_cache[key]
   if cached == nil then
     local surface = game.get_surface(job.surface_index)
-    local function owned(loc, owner)
-      return { position = loc.position, direction = loc.direction, rail_layer = loc.rail_layer, owner = owner }
+    local function owned(loc, owner, end_info)
+      return { position = loc.position, direction = loc.direction, rail_layer = loc.rail_layer, owner = owner,
+        waterway = end_info.waterway }
     end
     local spots = {}
-    if info.usable then spots[1] = owned(info.out_loc, info.index) end
-    if info.alt_out_loc and info.alt_usable then spots[#spots + 1] = owned(info.alt_out_loc, info.index) end
+    if info.usable then spots[1] = owned(info.out_loc, info.index, info) end
+    if info.alt_out_loc and info.alt_usable then spots[#spots + 1] = owned(info.alt_out_loc, info.index, info) end
     local own = usable_spot(job, info.location, spots)
     local nb = info.neighbours and #info.neighbours == 1 and info.neighbours[1]
     local beyond = nb and nb.index and job.graph.ends[nb.index][nb.rail_end]
     if beyond and #beyond.neighbours == 1 then
       for _, loc in ipairs({ beyond.usable and beyond.in_loc, beyond.alt_usable and beyond.alt_in_loc or false }) do
-        if loc and not spot_of_other_joint(surface, loc, info.location) then spots[#spots + 1] = owned(loc, nb.index) end
+        if loc and not spot_of_other_joint(surface, loc, info.location) then spots[#spots + 1] = owned(loc, nb.index, beyond) end
       end
     end
     cached = usable_spot(job, info.location, spots)
@@ -447,12 +466,12 @@ local function entry_spot_for(job, info)
   local cached = job.spot_cache[key]
   if cached == nil then
     local spots = {}
-    if info.usable then
-      spots[1] = { position = info.in_loc.position, direction = info.in_loc.direction, rail_layer = info.in_loc.rail_layer, owner = info.index }
+    local function owned(loc)
+      return { position = loc.position, direction = loc.direction, rail_layer = loc.rail_layer, owner = info.index,
+        waterway = info.waterway }
     end
-    if info.alt_in_loc and info.alt_usable then
-      spots[#spots + 1] = { position = info.alt_in_loc.position, direction = info.alt_in_loc.direction, rail_layer = info.alt_in_loc.rail_layer, owner = info.index }
-    end
+    if info.usable then spots[1] = owned(info.in_loc) end
+    if info.alt_in_loc and info.alt_usable then spots[#spots + 1] = owned(info.alt_in_loc) end
     cached = usable_spot(job, info.location, spots)
     job.spot_cache[key] = cached
   end
@@ -862,6 +881,7 @@ local function add_placement(placements, kind, loc, role, joint, sides)
     joint = { position = copy_position(joint.position), direction = joint.direction },
     sides = sides,
     owner = loc.owner,
+    waterway = loc.waterway, -- a buoy (Cargo Ships), not a rail signal
     fallback = loc.fallback,
   }
   placements.keys[key] = placements.list[#placements.list]
@@ -890,6 +910,7 @@ local function one_per_rail(list)
     else
       if taken[key(p.owner, p.direction)] then
         p.position, p.direction, p.rail_layer, p.owner = copy_position(f.position), f.direction, f.rail_layer, f.owner
+        p.waterway = f.waterway
       end
       local k = key(p.owner, p.direction)
       if not taken[k] then
@@ -1248,7 +1269,8 @@ STAGES[#STAGES + 1] = { name = "placements", run = function(job)
           local outside = { location = re.location, out_loc = re.out_signal_location,
             alt_out_loc = re.alternative_out_signal_location,
             usable = rail_graph.spots_usable(nb.rail),
-            alt_usable = rail_graph.alternative_spots_usable(nb.rail) }
+            alt_usable = rail_graph.alternative_spots_usable(nb.rail),
+            waterway = waterways.is_waterway(nb.rail) }
           local loc, joint = spot(outside), re.location
           if not loc and #back.neighbours == 1 then loc = entry_spot_for(job, back) end
           if not loc then loc, joint = inward_edge_spot(job, i, true) end
@@ -1329,10 +1351,12 @@ STAGES[#STAGES + 1] = { name = "removals", run = function(job, surface, force)
   local candidates = {}
   for _, e in ipairs(surface.find_entities_filtered { area = area, type = rail_graph.SIGNAL_TYPES, force = force }) do
     local attached = e.get_connected_rails()
-    if on_processed_track(e, attached) then
+    -- A Cargo Ships bridge's own signals stay (they belong to the bridge).
+    if not waterways.is_bridge_signal(e) and on_processed_track(e, attached) then
       local kind = e.type == "rail-chain-signal" and "chain" or "rail"
-      -- A detached signal is never kept: it is removed and built again.
-      if #attached == 0 then kind = "detached" end
+      -- A detached signal is never kept: it is removed and built again. Nor
+      -- is a rail signal on a waterway, or a buoy on a rail.
+      if #attached == 0 then kind = "detached" elseif not waterways.signal_fits(e, attached) then kind = "wrong" end
       candidates[#candidates + 1] = { signal = { entity = e }, key = kind .. "|" .. rail_graph.location_key(
         { position = e.position, direction = e.direction, rail_layer = e.rail_layer }) }
     end

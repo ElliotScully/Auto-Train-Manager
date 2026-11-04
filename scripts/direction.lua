@@ -103,13 +103,20 @@ local function direct_evidence(graph, seg_of, forward, signals, stops, trains)
     local s = seg_of[i]
     direct[s] = merge(direct[s], bit_of(forward, i, rail_end))
   end
+  -- A Cargo Ships bridge guards both directions at each entrance: no evidence.
+  local function signalled(loc)
+    for _, s in ipairs(rail_graph.signals_at(signals, loc)) do
+      if not s.bridge then return true end
+    end
+    return false
+  end
   for i = 1, #graph.rails do
     for _, rail_end in ipairs(rail_graph.ENDS) do
       local info = graph.ends[i][rail_end]
-      if #rail_graph.signals_at(signals, info.out_loc) > 0 then add(i, rail_end) end
-      if #rail_graph.signals_at(signals, info.in_loc) > 0 then add(i, other_end(rail_end)) end
-      if info.alt_out_loc and #rail_graph.signals_at(signals, info.alt_out_loc) > 0 then add(i, rail_end) end
-      if info.alt_in_loc and #rail_graph.signals_at(signals, info.alt_in_loc) > 0 then add(i, other_end(rail_end)) end
+      if signalled(info.out_loc) then add(i, rail_end) end
+      if signalled(info.in_loc) then add(i, other_end(rail_end)) end
+      if info.alt_out_loc and signalled(info.alt_out_loc) then add(i, rail_end) end
+      if info.alt_in_loc and signalled(info.alt_in_loc) then add(i, other_end(rail_end)) end
     end
   end
   for _, stop in ipairs(stops) do

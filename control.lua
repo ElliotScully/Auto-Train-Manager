@@ -128,7 +128,7 @@ local function plan_is_stale(plan)
   for _, c in ipairs(plan.conflicts or {}) do clearing[string.format("%g,%g", c.position.x, c.position.y)] = true end
   for _, p in ipairs(plan.placements) do
     if p.rail_layer == defines.rail_layer.ground and not clearing[string.format("%g,%g", p.position.x, p.position.y)]
-      and planner.spot_taken(surface, p.position) then
+      and planner.spot_taken(surface, p) then
       return true
     end
   end

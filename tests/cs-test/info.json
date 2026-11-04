@@ -1,0 +1,9 @@
+{
+  "name": "cs-test",
+  "version": "0.1.0",
+  "title": "Auto Train Manager Cargo Ships tests",
+  "author": "dark",
+  "factorio_version": "2.1",
+  "dependencies": ["base", "auto-train-manager", "cargo-ships"],
+  "description": "Headless Cargo Ships test cases for Auto Train Manager (tests/cargo-ships.sh). Not for gameplay."
+}

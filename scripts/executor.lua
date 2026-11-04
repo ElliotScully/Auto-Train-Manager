@@ -7,6 +7,7 @@
 -- Bot jobs are tracked in storage.atm_jobs and polled every 60 ticks.
 
 local build_progress = require("scripts.build_progress")
+local waterways = require("scripts.waterways")
 
 local M = {}
 
@@ -16,7 +17,10 @@ local TIMEOUT_TICKS = 36000
 local STALL_TICKS = 7200
 local STALL_SHOWN = 3
 
-local SIGNAL_NAMES = { rail = "rail-signal", chain = "rail-chain-signal" }
+-- Rail signal or buoy, for a placement.
+local function signal_name(p)
+  return waterways.signal_name(p.kind, p.waterway)
+end
 
 function M.init()
   storage.atm_jobs = storage.atm_jobs or {}
@@ -85,12 +89,14 @@ end
 
 -- Ground signals occupy one tile, which may be water beside a rail causeway.
 -- Use the surface's cover tile so water variants and force overrides work too.
+-- Buoys need the water, and water on or beside a waterway is never covered
+-- (waterways.keep_water; the planner does not plan rail signals there).
 local function landfill_tiles(plan, surface, force)
   local tiles, seen = {}, {}
   for _, p in ipairs(plan.placements) do
-    if p.rail_layer == defines.rail_layer.ground then
+    if p.rail_layer == defines.rail_layer.ground and not p.waterway then
       local tile = surface.get_tile(p.position)
-      if tile.collides_with("water_tile") then
+      if tile.collides_with("water_tile") and not waterways.keep_water(surface, p.position) then
         local cover = surface.get_default_cover_tile(force, tile.name) or tile.prototype.default_cover_tile
         local key = tile.position.x .. "," .. tile.position.y
         if cover and not seen[key] then
@@ -130,7 +136,7 @@ local function execute_instant(player, plan, surface, force, tiles)
   end
   for _, p in ipairs(plan.placements) do
     local entity = surface.create_entity {
-      name = SIGNAL_NAMES[p.kind], position = p.position, direction = p.direction,
+      name = signal_name(p), position = p.position, direction = p.direction,
       rail_layer = p.rail_layer, force = force,
     }
     if entity then
@@ -149,7 +155,9 @@ end
 
 -- Removals (real signals only) that sit exactly where a placement of the other
 -- kind goes. Those are upgraded in place: a ghost on top of a signal cannot be
--- built until the old one is gone, and an upgrade is one bot trip.
+-- built until the old one is gone, and an upgrade is one bot trip. Only within
+-- a fast-replace group (rail signals, or buoys): a rail signal on a waterway
+-- cannot be upgraded to a buoy, so it is removed and the buoy built after.
 -- Returns placement index -> removal entity, and the set of upgraded removals.
 local function find_swaps(plan)
   local by_location = {}
@@ -161,7 +169,9 @@ local function find_swaps(plan)
   local swaps, swapped = {}, {}
   for i, p in ipairs(plan.placements) do
     local entity = by_location[location_key(p.position, p.direction, p.rail_layer)]
-    if entity and entity.name ~= SIGNAL_NAMES[p.kind] and not swapped[entity.unit_number] then
+    local target = signal_name(p)
+    if entity and entity.name ~= target and not swapped[entity.unit_number]
+        and entity.prototype.fast_replaceable_group == prototypes.entity[target].fast_replaceable_group then
       swaps[i] = entity
       swapped[entity.unit_number] = true
     end
@@ -209,7 +219,7 @@ local function execute_bots(player, plan, surface, force, tiles)
   for i, p in ipairs(plan.placements) do
     local old = swaps[i]
     if old then
-      if old.order_upgrade { target = SIGNAL_NAMES[p.kind], force = force, player = player,
+      if old.order_upgrade { target = signal_name(p), force = force, player = player,
             undo_index = next_undo_index() } then
         upgrades[#upgrades + 1] = old
       else
@@ -217,7 +227,7 @@ local function execute_bots(player, plan, surface, force, tiles)
       end
     else
       local ghost = surface.create_entity {
-        name = "entity-ghost", inner_name = SIGNAL_NAMES[p.kind], position = p.position,
+        name = "entity-ghost", inner_name = signal_name(p), position = p.position,
         direction = p.direction, rail_layer = p.rail_layer, force = force,
         player = player, undo_index = next_undo_index(),
       }

@@ -97,12 +97,14 @@ local function warning_counts(warnings)
   return counts
 end
 
+-- Placements per locale key: rail, chain, and buoy, chain-buoy (Cargo Ships).
 local function count_kinds(placements)
-  local rail, chain = 0, 0
+  local counts = { rail = 0, chain = 0, buoy = 0, ["chain-buoy"] = 0 }
   for _, placement in ipairs(placements) do
-    if placement.kind == "chain" then chain = chain + 1 else rail = rail + 1 end
+    local key = placement.waterway and (placement.kind == "chain" and "chain-buoy" or "buoy") or placement.kind
+    counts[key] = counts[key] + 1
   end
-  return rail, chain
+  return counts
 end
 
 -- What to do where every signal spot of a joint is taken by other entities.
@@ -175,9 +177,12 @@ end
 
 local function open_gui(player, plan, length_info, truncated, taken)
   local frame = player.gui.screen.add({ type = "frame", name = FRAME, direction = "vertical", caption = { "atm.preview-title" } })
-  local rail, chain = count_kinds(plan.placements)
-  frame.add({ type = "label", caption = { "atm.placements-rail", rail } })
-  frame.add({ type = "label", caption = { "atm.placements-chain", chain } })
+  local counts = count_kinds(plan.placements)
+  frame.add({ type = "label", caption = { "atm.placements-rail", counts.rail } })
+  frame.add({ type = "label", caption = { "atm.placements-chain", counts.chain } })
+  for _, key in ipairs({ "buoy", "chain-buoy" }) do
+    if counts[key] > 0 then frame.add({ type = "label", caption = { "atm.placements-" .. key, counts[key] } }) end
+  end
   frame.add({ type = "label", caption = { "atm.removals", #plan.removals } })
   frame.add({ type = "label", caption = { "atm.kept", plan.stats and plan.stats.kept or 0 } })
   frame.add({ type = "label", caption = { "atm.warnings", #plan.warnings } })
