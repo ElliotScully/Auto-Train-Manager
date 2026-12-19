@@ -1,0 +1,24 @@
+name: Feature request
+description: Suggest a new option, a smarter signalling rule or support for another mod.
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do
+      description: Describe the track layout or situation where the mod falls short today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you would like the mod to do
+    validations:
+      required: true
+  - type: textarea
+    id: example
+    attributes:
+      label: Example blueprint
+      description: A blueprint string of a layout that shows the case, if you have one.
+      render: text

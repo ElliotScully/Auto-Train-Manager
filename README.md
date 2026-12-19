@@ -1,5 +1,9 @@
 # Auto Train Manager
 
+[Mod Portal](https://mods.factorio.com/mod/auto-train-manager) · [Changelog](changelog.txt) · [Report a bug](https://github.com/ElliotScully/Auto-Train-Manager/issues/new/choose)
+
+![Factorio 2.1](https://img.shields.io/badge/Factorio-2.1-orange) ![License: MIT](https://img.shields.io/badge/license-MIT-blue)
+
 Drag over your rail network and get a complete signal layout. The mod works out which way each track runs, splits junctions into sensible blocks, and replaces the signals in the selection. You see a preview first, then confirm.
 
 ## How to use
@@ -36,6 +40,10 @@ Alt-drag with the planner clears the preview.
 - Old rails from saves started before Factorio 2.0 (legacy rails) work, but diagonal legacy junctions can be misread.
 - Works with elevated rails.
 - Minimal Cargo Ships support: waterways get buoys and chain buoys by the same rules, ports count as stations, ships set the block length, no landfill goes near a waterway, and bridges are left as Cargo Ships builds them. Tested on test maps only, not yet on a real Cargo Ships save.
+
+## Bugs and feedback
+
+Report bugs and request features on [GitHub Issues](https://github.com/ElliotScully/Auto-Train-Manager/issues). A blueprint string or save of the affected track helps most. See [CONTRIBUTING.md](CONTRIBUTING.md) to work on the code.
 
 ## Testing
 

@@ -1,0 +1,80 @@
+name: Bug report
+description: Wrong signals, a lockup, a crash or anything else the mod gets wrong.
+title: "[Bug] "
+labels: ["bug", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. A blueprint string or save file of the track makes a bug far easier to fix.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What did the planner do, and what did you expect instead?
+      placeholder: After confirming, the trains at the T-junction lock up because...
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Select the junction with the Train signal planner
+        2. Confirm the preview
+        3. ...
+    validations:
+      required: true
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Kind of problem
+      options:
+        - Wrong or missing signals
+        - Trains lock up (deadlock) after signalling
+        - Crash or script error
+        - Build never finishes / trains stay paused
+        - GUI or preview problem
+        - Multiplayer problem
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: track
+    attributes:
+      label: Blueprint string or save file
+      description: Paste a blueprint string of the affected track, or attach a zipped save. Mark where the problem is if the area is large.
+      render: text
+  - type: input
+    id: mod-version
+    attributes:
+      label: Auto Train Manager version
+      placeholder: "0.6.0"
+    validations:
+      required: true
+  - type: input
+    id: factorio-version
+    attributes:
+      label: Factorio version
+      placeholder: "2.1.x"
+    validations:
+      required: true
+  - type: checkboxes
+    id: dlc
+    attributes:
+      label: Expansion and rail mods in use
+      options:
+        - label: Space Age
+        - label: Elevated rails
+        - label: Cargo Ships
+  - type: textarea
+    id: other-mods
+    attributes:
+      label: Other mods
+      description: Other enabled mods, especially anything that changes rails, signals or trains.
+  - type: textarea
+    id: log
+    attributes:
+      label: Error message or log
+      description: For crashes, paste the error text or the relevant part of factorio-current.log.
+      render: text
