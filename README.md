@@ -48,17 +48,3 @@ Report bugs and request features on [GitHub Issues](https://github.com/ElliotScu
 ## Testing
 
 Tested headlessly against real saves (including hour-long train simulations checking for lockups and time spent waiting at signals) and against over a hundred published rail blueprints (Tertius's 2-lane book, TiMatic's Intersection Compendium, LuziferSenpai's Space Age grid book), checking that every signal is placed, attached to its rail, and actually separates blocks.
-
-## Publishing
-
-Requires Python 3, Bash and curl. Copy `.env.example` to `.env`, run `chmod 600 .env`, and set `FACTORIO_API_KEY` to a Factorio profile API key with the `ModPortal: Upload Mods` permission. `.env` and `.env.*` are ignored by Git, except for the empty example. The release ZIP includes only the files listed in `tools/package.sh`.
-
-Update the version in `info.json` and add a matching entry at the top of `changelog.txt`, then run:
-
-```sh
-tests/run.sh
-python3 tools/publish.py --dry-run
-python3 tools/publish.py
-```
-
-The publisher builds the ZIP, refuses an already published version, uploads it and verifies its checksum on the portal. An exported `FACTORIO_API_KEY` takes precedence over `.env`; `--env-file /path/to/file` selects another local file. Env values are literal, with optional quotes and comments, without shell expansion. API keys and upload URLs stay out of command arguments and logs. This project uses Factorio's upload API and is not affiliated with Wube Software.
